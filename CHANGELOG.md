@@ -6,6 +6,13 @@ New release entries are generated from commits on `main` and `dev`: `fix:` bumps
 version, `feat:` bumps the minor version, and `rework:` bumps the major version. See
 [the release workflow guide](Docs/Galaxy-XR-Companion/GITHUB-ACTIONS-RELEASE.md).
 
+## [2.3.1] - 2026-11-30
+
+### Fixes
+
+- driver: keep driverConfigLock off the Present path (`deb0891`)
+- driver: leave showAdvancedGraphs to SteamVR (`af7cac1`)
+
 ## [2.3.1-dev.1] - 2026-11-30
 
 ### Fixes
