@@ -6,6 +6,7 @@
 #include "DeviceProvider.h"
 #include "ZeroCopy.h"
 #include "../Config/ConfigLoader.h"
+#include "../Config/FrameConfigSnapshot.h"
 #include <chrono>
 #include <cmath>
 #include <algorithm>
@@ -37,6 +38,18 @@ void FrameShimNoteSubmit(){
 	shimCadenceLastMs = now;
 	shimCadenceCount++;
 }
+}
+
+// 2026-11-29 present-path lock fix: frame-path config reads use the snapshot
+// published under driverConfigLock by its writers (see FrameConfigSnapshot.h),
+// so SubmitLayer/Present never wait for GalaxyXRDeviceProvider::RunFrame.
+// The locked fallback runs only before the first publish (driver Init).
+static std::shared_ptr<const FrameConfigSnapshot> FrameConfig(){
+	auto snap = gxr::frameconfig::Load();
+	if(snap){ return snap; }
+	std::lock_guard<std::mutex> configGuard(driverConfigLock);
+	gxr::frameconfig::PublishLocked();
+	return gxr::frameconfig::Load();
 }
 
 void FrameShimCadenceSnapshot(uint32_t* count, double* maxGapMs){
@@ -242,11 +255,7 @@ static double NowSeconds(){
 }
 
 void DirectModeComponentShim::UpdateStationaryDimming(const vr::HmdMatrix34_t &pose){
-	StreamFrameDimmingConfig dimming;
-	{
-		std::lock_guard<std::mutex> configGuard(driverConfigLock);
-		dimming = driverConfig.streamFrame.stationaryDimming;
-	}
+	StreamFrameDimmingConfig dimming = FrameConfig()->streamFrame.stationaryDimming;
 	double now = NowSeconds();
 	if(!dimming.enable){
 		dimFactor = 0;
@@ -292,10 +301,10 @@ void DirectModeComponentShim::UpdateStationaryDimming(const vr::HmdMatrix34_t &p
 void DirectModeComponentShim::UpdateSwimProbePose(const vr::HmdMatrix34_t &pose){
 	bool calibDot;
 	{
-		std::lock_guard<std::mutex> configGuard(driverConfigLock);
+		const auto snap = FrameConfig();
 		// probeCapture is the one-switch scoring mode: it implies the dot
-		calibDot = driverConfig.streamFrame.eyeGaze.calibDot
-			|| driverConfig.streamFrame.eyeGaze.probeCapture;
+		calibDot = snap->streamFrame.eyeGaze.calibDot
+			|| snap->streamFrame.eyeGaze.probeCapture;
 	}
 	double now = NowSeconds();
 	// orientation basis columns of the render pose (head basis in world)
@@ -441,11 +450,7 @@ static void ShimQuatRotate(const vr::HmdQuaternion_t &q, const double v[3], doub
 // being superseded is deactivated with a log line so precedence is visible.
 
 void DirectModeComponentShim::UpdateInteractiveModes(FrameProcessSettings &settings){
-	bool alignOn;
-	{
-		std::lock_guard<std::mutex> configGuard(driverConfigLock);
-		alignOn = driverConfig.controllers.aligner.enable;
-	}
+	bool alignOn = FrameConfig()->controllers.aligner.enable;
 	bool centerOn = settings.config.distortion.centerTune.enable;
 	bool bandOn = settings.config.distortion.tune.enable;
 	deviceProvider.SetTunerInputActive(alignOn || centerOn || bandOn);
@@ -592,10 +597,10 @@ void DirectModeComponentShim::SaveCenterProfile(const FrameProcessSettings &sett
 	StreamFrameDistortionConfig distortion;
 	double baseK1, baseK2;
 	{
-		std::lock_guard<std::mutex> configGuard(driverConfigLock);
-		distortion = driverConfig.streamFrame.distortion;
-		baseK1 = driverConfig.streamFrame.k1;
-		baseK2 = driverConfig.streamFrame.k2;
+		const auto snap = FrameConfig();
+		distortion = snap->streamFrame.distortion;
+		baseK1 = snap->streamFrame.k1;
+		baseK2 = snap->streamFrame.k2;
 	}
 	json curves = json::object();
 	for(const auto &pair : distortion.curves){
@@ -680,11 +685,11 @@ void DirectModeComponentShim::UpdateAligner(FrameProcessSettings &settings){
 		ControllersConfig controllers;
 		double gripL[3], gripR[3];
 		{
-			std::lock_guard<std::mutex> configGuard(driverConfigLock);
-			controllers = driverConfig.controllers;
+			const auto snap = FrameConfig();
+			controllers = snap->controllers;
 			for(int i = 0; i < 3; i++){
-				gripL[i] = driverConfig.streamFrame.kalmanGripLeftCm[i];
-				gripR[i] = driverConfig.streamFrame.kalmanGripRightCm[i];
+				gripL[i] = snap->streamFrame.kalmanGripLeftCm[i];
+				gripR[i] = snap->streamFrame.kalmanGripRightCm[i];
 			}
 		}
 		for(int i = 0; i < 3; i++){
@@ -1664,25 +1669,31 @@ void DirectModeComponentShim::SaveTunedProfile(const FrameProcessSettings &setti
 
 bool DirectModeComponentShim::GetActiveSettings(FrameProcessSettings &settings, bool &processAtSubmit){
 	{
-		std::lock_guard<std::mutex> configGuard(driverConfigLock);
+		// 2026-11-29 present-path lock fix: one immutable snapshot, read
+		// lock-free. streamFrame, policy, debugGeneration and the dashboard
+		// flag were published together under driverConfigLock, so the eye and
+		// encoder settings still cannot mix a stored setting with a different
+		// baseline policy.
+		const auto snap = FrameConfig();
 		// 2026-09-25: gaze prediction must read the saved settings, not the
 		// default-constructed frame snapshot. Resolve every consumer first.
-		settings.config = driverConfig.streamFrame;
-		settings.debugGeneration = driverConfig.debugGeneration;
-		processAtSubmit = driverConfig.streamFrame.processAtSubmitLayer;
-		// 2026-09-19 SDR10 baseline: resolve the effective color policy from
-		// the SAME snapshot under the SAME lock so eye and encoder settings
-		// cannot mix stored settings with a different baseline policy.
-		settings.policy = gxr::ResolveSdr10Policy(driverConfig);
+		settings.config = snap->streamFrame;
+		settings.debugGeneration = snap->debugGeneration;
+		processAtSubmit = snap->streamFrame.processAtSubmitLayer;
+		settings.policy = snap->policy;
 		// 2026-09-25: require explicit SDR10 enhancement consent for old/external files too.
 		settings.config.enable = gxr::ImageEnhancementsEnabled(settings.config, settings.policy);
-		if(driverConfigLoader.info.isDashboardOpen && driverConfig.streamFrame.skipColorWhileDashboardOpen){
+		if(snap->isDashboardOpen && snap->streamFrame.skipColorWhileDashboardOpen){
 			settings.applyColor = false;
 		}
-		// Publish before releasing the config lock so an older scene snapshot
-		// cannot undo a newer provider OFF/consent update. Post-pack CAS has
-		// no eye-texture work of its own, so this precedes the activity gate.
-		FrameProcessor::UpdateEncoderSettings(settings);
+		// 2026-11-29: the encoder publish (FrameProcessor::UpdateEncoderSettings:
+		// post-pack/tap SetConfig, TryInstall, heartbeat) no longer runs on the
+		// Present thread. GalaxyXRDeviceProvider::RunFrame already publishes the
+		// identical settings (same streamFrame + ResolveSdr10Policy; the
+		// function applies ImageEnhancementsEnabled itself) every tick under
+		// driverConfigLock, and Init publishes before hooks are installed. With
+		// a single publisher, an older scene snapshot can no longer undo a
+		// newer provider OFF update either.
 	}
 	// live gaze for the frame about to be processed (dynamic pupil swim /
 	// gaze debug). 100ms staleness guard: a brief hiccup degrades to the
