@@ -4,6 +4,7 @@
 #include <vector>
 #include <chrono>
 #include "../Config/ConfigLoader.h"
+#include "../Config/FrameConfigSnapshot.h"
 #include "../Config/SdrColorPolicy.h"
 #include "../Config/GameLinkLayoutPolicy.h"
 #include "../Config/StreamTiers.h"
@@ -359,7 +360,7 @@ static void ApplyHeadsetProfileSetting(const std::string &modelNumberIn, const g
 		DriverLog("GalaxyXR: SDR10 baseline is stored On but H.264 is selected (streamFrame.nvencCodec=1). H.264 carries 8-bit only, so the baseline's supports10bit request is suppressed; the Companion switch reads Off and disabled until another codec is selected. A stored explicit advanced profileSupports10bit request remains user-owned.");
 	}
 	for(const auto& section : gxr::VrlinkCapabilitySections(g.vrlinkHeadsetProfile, modelNumberIn)){
-		DriverLog("GalaxyXR: headset profile apply: section %s profile=%d requestedTile=%d (fixed requested range) supports10bit=%d codecBlocked=%d overlay=%d",
+		DriverLog("GalaxyXR: headset profile apply: section %s profile=%d requestedTile=%d (fixed requested range) supports10bit=%d codecBlocked=%d debugRegionColoring=%d",
 			section.c_str(), (int)policy.profileEnabled, maxSfw, (int)policy.profileSupports10bit, (int)policy.codecBlocked, (int)g.vrlinkDebugOverlay);
 		const char* sec = section.c_str();
 		// The enabled custom profile is what unlocks vrlink's eye-tracking component; identity
@@ -417,14 +418,25 @@ static void ApplyHeadsetProfileSetting(const std::string &modelNumberIn, const g
 		// 2026-09-25: OFF is an explicit request, not recovery of an older
 		// enabled value. Keep originals journaled for uninstall; the caller
 		// applies explicit expert values/removals after this normal request.
-		bool overlayOk = SetBoolIfDifferent(section.c_str(), "debugRegionColoring", g.vrlinkDebugOverlay);
-		overlayOk &= SetBoolIfDifferent(section.c_str(), "showAdvancedGraphs", g.vrlinkDebugOverlay);
+		const bool overlayOk = SetBoolIfDifferent(section.c_str(), "debugRegionColoring", g.vrlinkDebugOverlay);
 		if(overlayOk){
-			DriverLog("GalaxyXR: wrote selected-section debugRegionColoring/showAdvancedGraphs = %d (effective at next connect)",
+			DriverLog("GalaxyXR: wrote selected-section debugRegionColoring = %d (effective at next connect)",
 				(int)g.vrlinkDebugOverlay);
 		}else{
-			DriverLog("GalaxyXR: selected-section debugRegionColoring/showAdvancedGraphs = %d was NOT applied: a journaled SteamVR write failed", (int)g.vrlinkDebugOverlay);
+			DriverLog("GalaxyXR: selected-section debugRegionColoring = %d was NOT applied: a journaled SteamVR write failed", (int)g.vrlinkDebugOverlay);
 		}
+		// 2026-11-30: showAdvancedGraphs belongs to SteamVR Settings > Steam Link
+		// (driver_vrlink). A value in this per-headset section would beat it, so
+		// release any value this driver journaled earlier. An explicit extra key
+		// is the user's opt-in and is written by ApplyVrlinkExtraKeysIn.
+		const auto& graphExtraKeys = g.vrlinkExtraKeys;
+		const bool explicitAdvancedGraphs = std::any_of(graphExtraKeys.begin(), graphExtraKeys.end(),
+			[](const auto& entry){ return std::get<0>(entry) == "showAdvancedGraphs"; });
+		if(!explicitAdvancedGraphs){
+			gxrsettings::RestoreOwnedKey(section.c_str(), "showAdvancedGraphs");
+		}
+		DriverLog("GalaxyXR: showAdvancedGraphs in [%s] is left to SteamVR (driver_vrlink)%s",
+			section.c_str(), explicitAdvancedGraphs ? " except for the explicit extra key" : "");
 	}
 }
 
@@ -457,8 +469,9 @@ static void ApplyVrlinkExtraKeysIn(const char* section){
 		const std::string &name = std::get<0>(e); char kind = std::get<1>(e); double v = std::get<2>(e);
 		if(name.empty()){ continue; }
 		// Debug Mode policy (2026-10-01): saved expert keys must not
-		// reopen diagnostic overlays while the master is OFF.
-		if(!driverConfig.debugMode && (name == "debugRegionColoring" || name == "showAdvancedGraphs")){
+		// reopen the region tint while the master is OFF. showAdvancedGraphs is
+		// not gated: an explicit entry is the user's opt-in.
+		if(!driverConfig.debugMode && name == "debugRegionColoring"){
 			continue;
 		}
         if(gxr::IsVrlinkReservedKey(name)){
@@ -484,7 +497,6 @@ static void ApplyVrlinkExtraKeysIn(const char* section){
 		// Explicit OFF preserves journal originals for uninstall and
 		// clears requests left by an earlier enabled expert override.
 		SetBoolIfDifferent(section, "debugRegionColoring", false);
-		SetBoolIfDifferent(section, "showAdvancedGraphs", false);
 	}
 }
 
@@ -1535,10 +1547,19 @@ void GalaxyXRControllerShim::RunFrame(){
 	if(!driverConfig.galaxyXr.nativeIdentity){
 		return;
 	}
-	// config hot-reload: swap the model live when the variant changes
-	if(TargetModelName() != appliedModel){
-		ApplyIdentity();
-		return;
+	// config hot-reload: swap the model live when the variant changes.
+	// 2026-11-29: only re-evaluate after a config/info publish (reload), not
+	// every frame: TargetModelName() can scan and stat the rendermodels folder,
+	// which cost ~0.4 ms per RunFrame while holding driverConfigLock.
+	{
+		const uint64_t generation = gxr::frameconfig::PublishGeneration().load(std::memory_order_acquire);
+		if(generation != modelCheckGeneration){
+			modelCheckGeneration = generation;
+			if(TargetModelName() != appliedModel){
+				ApplyIdentity();
+				return;
+			}
+		}
 	}
 	// icon drift poll, ~1 Hz: re-assert if vrlink rewrote the status icons
 	// behind us (see SetDeviceIcons). one property read per second.

@@ -116,7 +116,7 @@ export class DebugPage extends BasePage {
         parts.push(settingFieldRow('galaxyXr.vrlinkDebugOverlay', html`
           <app-switch .checked=${!!galaxyXr.vrlinkDebugOverlay} @change=${(e: CustomEvent) => { galaxyXr.vrlinkDebugOverlay = e.detail; save(); }}></app-switch>
         `, {
-          tip: t("Show the encoder's diagnostic overlay. Turn it off for normal play after collecting the information you need.\n\nDisplays a coloured overlay on the foveated area and the streamer's advanced graphs (encode time, RFOV %). Diagnostic only; takes effect at the next connect.\n\nValue: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side: writes the vrlink debug overlay keys; needs the NVENC Tap and a reconnect.")
+          tip: t("Tint the foveated regions of the stream in colour. Turn it off for normal play after collecting the information you need.\n\nOnly the coloured region tint is controlled here. Advanced graphs are toggled in SteamVR Settings > Steam Link > 'Show advanced graphs'. Diagnostic only; takes effect at the next connect.\n\nValue: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side: writes the vrlink debugRegionColoring key; needs the NVENC Tap and a reconnect.")
         }));
         parts.push(settingFieldRow('streamFrame.nvencFixLevel', html`
           <app-switch .checked=${!!settings.nvencFixLevel} @change=${(e: CustomEvent) => { settings.nvencFixLevel = e.detail; save(); }}></app-switch>

@@ -3468,11 +3468,11 @@ Diagnostic: limits the correction to a radius band so one region of the curve ca
 Value: streamFrame.distortion.annulus.enable (settings.json). Driver side: limits the correction to a radius band.</source>
       </trans-unit>
       <trans-unit id="1882400697" datatype="html">
-        <source>Show the encoder's diagnostic overlay. Turn it off for normal play after collecting the information you need.
+        <source>Tint the foveated regions of the stream in colour. Turn it off for normal play after collecting the information you need.
 
-Displays a coloured overlay on the foveated area and the streamer's advanced graphs (encode time, RFOV %). Diagnostic only; takes effect at the next connect.
+Only the coloured region tint is controlled here. Advanced graphs are toggled in SteamVR Settings &gt; Steam Link &gt; 'Show advanced graphs'. Diagnostic only; takes effect at the next connect.
 
-Value: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side: writes the vrlink debug overlay keys; needs the NVENC Tap and a reconnect.</source>
+Value: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side: writes the vrlink debugRegionColoring key; needs the NVENC Tap and a reconnect.</source>
       </trans-unit>
       <trans-unit id="1371545810" datatype="html">
         <source>Show the lens-correction controls inside the headset. Use the GxR Tuner and Scoring guide before changing a working profile.

@@ -25,7 +25,7 @@ $extra = Get-FunctionBody $source 'static void ApplyVrlinkExtraKeysIn('
 [IO.File]::WriteAllText((Join-Path $outputDirectory 'VrlinkExtraKeysWriter.generated.h'),
     "void ApplyVrlinkExtraKeysIn(const char* section) {`n$extra`n}`n", [Text.UTF8Encoding]::new($false))
 $early = Get-FunctionBody $source 'void GalaxyXR_EarlyApplyVrlinkSettings()'
-$activation = Get-FunctionBody $source 'void GalaxyXRHmdShim::PosTrackedDeviceActivate('
+$activation = Get-FunctionBody $source 'void GalaxyXRHmdShim::ActivateShim('
 $activationStart = $activation.IndexOf('RestoreInactiveVrlinkSettings(origModelNumber);')
 $activationEnd = [regex]::Match($activation, '(?m)^\t\{\s*\r?\n\t\tstd::lock_guard<std::mutex> lock\(trackingCapabilitiesMutex\);')
 if ($activationStart -lt 0 -or !$activationEnd.Success -or $activationEnd.Index -le $activationStart) {
@@ -36,7 +36,7 @@ $run = Get-FunctionBody $source 'void GalaxyXRHmdShim::RunFrame()'
 $runStart = $run.IndexOf('const bool routeChanged =')
 if ($runStart -lt 0) { throw 'RunFrame settings publication boundary missing.' }
 $run = $run.Substring($runStart)
-$generated = "void EarlySettingsForTest() {`n$early`n}`nvoid PriorityShim::ActivateSettings() {`n$activation`n}`nvoid PriorityShim::RunFrameSettings() {`n$run`n}`n"
+$generated = "void EarlySettingsForTest() {`n$early`n}`nvoid PriorityShim::ActivateSettings() {`nconst bool configLockHeld = false;`n$activation`n}`nvoid PriorityShim::RunFrameSettings() {`n$run`n}`n"
 [IO.File]::WriteAllText((Join-Path $outputDirectory 'VrlinkExtraKeysControlFlow.generated.h'), $generated, [Text.UTF8Encoding]::new($false))
 
 $testSource = Join-Path $repoRoot 'GalaxyXRDriver/tests/VrlinkExtraKeyPriorityTest.cpp'

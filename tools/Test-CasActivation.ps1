@@ -29,24 +29,28 @@ function Read-Code([string]$path) {
 }
 $shim = Read-Code (Join-Path $repoRoot 'GalaxyXRDriver/src/Driver/FrameComponentShim.cpp')
 $body = Get-CodeFunction $shim 'bool DirectModeComponentShim::GetActiveSettings('
+# 2026-11-29 present-path lock fix: GetActiveSettings runs on the SteamVR
+# Present thread. It must read the lock-free frame-config snapshot and must not
+# take driverConfigLock or publish encoder settings there; the provider (Init
+# before hooks, RunFrame under the lock) is the single encoder publisher.
 $callPattern = 'FrameProcessor::UpdateEncoderSettings\s*\(\s*settings\s*\)\s*;'
-$calls = [regex]::Matches($body, $callPattern)
-if ($calls.Count -ne 1) { throw 'GetActiveSettings must publish encoder settings exactly once.' }
-$call = $calls[0].Index
-$snapshot = $body.IndexOf('settings.config = driverConfig.streamFrame;')
-$policy = $body.IndexOf('settings.policy = gxr::ResolveSdr10Policy(driverConfig);')
+if ([regex]::Matches($body, $callPattern).Count -ne 0) {
+    throw 'GetActiveSettings must not publish encoder settings on the Present thread.'
+}
+if ($body -match 'driverConfigLock') {
+    throw 'GetActiveSettings must not take driverConfigLock on the Present thread.'
+}
+$snapshot = $body.IndexOf('settings.config = snap->streamFrame;')
+$policy = $body.IndexOf('settings.policy = snap->policy;')
 $gate = $body.IndexOf('bool colorActive =')
+if ($snapshot -lt 0 -or $body.IndexOf('FrameConfig()') -lt 0 -or $body.IndexOf('FrameConfig()') -gt $snapshot) {
+    throw 'GetActiveSettings must take one frame-config snapshot before reading settings.'
+}
 if ($snapshot -gt $body.IndexOf('settings.config.eyeGaze.predictionMs')) {
     throw 'Persisted gaze prediction must be read after taking the settings snapshot.'
 }
-if ($snapshot -lt 0 -or $policy -lt $snapshot -or $call -lt $policy -or $gate -lt $call) {
-    throw 'Encoder settings publication must follow the snapshot/policy and precede the eye activity gate.'
-}
-$prefix = $body.Substring(0, $call)
-if ($prefix -match '\breturn\b') { throw 'GetActiveSettings may not return before publishing encoder settings.' }
-$depth = ([regex]::Matches($prefix, '\{').Count - [regex]::Matches($prefix, '\}').Count)
-if ($depth -ne 1 -or $prefix -notmatch 'std::lock_guard<std::mutex> configGuard\(driverConfigLock\);') {
-    throw 'Encoder settings publication must be unconditional inside the snapshot lock, ordered against provider updates.'
+if ($policy -lt $snapshot -or $gate -lt $policy) {
+    throw 'The SDR10 policy must come from the same snapshot, before the eye activity gate.'
 }
 $processorPath = Join-Path $repoRoot 'GalaxyXRDriver/src/Driver/FrameProcessor.cpp'
 $processor = Read-Code $processorPath

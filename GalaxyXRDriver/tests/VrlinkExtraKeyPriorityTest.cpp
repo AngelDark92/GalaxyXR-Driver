@@ -8,12 +8,19 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <tuple>
+#include <vector>
 
 Config driverConfig;
 namespace {
 int checks = 0, failures = 0;
 std::map<std::string, double> values;
 std::string calls;
+std::vector<std::string> restoredKeys;
+bool Restored(const char* key) {
+    for(const auto& restored : restoredKeys) if(restored == key) return true;
+    return false;
+}
 void Check(bool condition, const std::string& message) {
     ++checks;
     if(!condition) { ++failures; std::cerr << "FAIL: " << message << '\n'; }
@@ -37,17 +44,23 @@ void ApplyStreamQualitySetting() {
     values["targetBandwidth"] = driverConfig.galaxyXr.customBandwidthMbit;
     values["streamFormatWidth"] = driverConfig.galaxyXr.customStreamFormatWidth;
 }
+namespace gxrsettings { void RestoreOwnedKey(const char*, const char*); }
 void ApplyHeadsetProfileSetting(const std::string&, const gxr::Sdr10BaselinePolicy& policy) {
     calls += 'P';
     values["supports10bit"] = policy.profileSupports10bit;
     values["debugRegionColoring"] = driverConfig.galaxyXr.vrlinkDebugOverlay;
-    values["showAdvancedGraphs"] = driverConfig.galaxyXr.vrlinkDebugOverlay;
+    // showAdvancedGraphs is left to SteamVR: only a journal-proven restore, and
+    // only when no explicit extra key owns it (mirrors the production writer).
+    bool explicitGraphs = false;
+    for(const auto& entry : driverConfig.galaxyXr.vrlinkExtraKeys)
+        if(std::get<0>(entry) == "showAdvancedGraphs") explicitGraphs = true;
+    if(!explicitGraphs) gxrsettings::RestoreOwnedKey("", "showAdvancedGraphs");
 }
 namespace gxrsettings {
 void SetInt32(const char*, const char* key, int32_t value) { values[key] = value; }
 void SetFloat(const char*, const char* key, float value) { values[key] = value; }
 void SetBool(const char*, const char* key, bool value) { values[key] = value; }
-void RestoreOwnedKey(const char*, const char* key) { values.erase(key); }
+void RestoreOwnedKey(const char*, const char* key) { restoredKeys.push_back(key); values.erase(key); }
 void RemoveKeyInSection(const char*, const char* key, vr::EVRSettingsError* error) { values.erase(key); *error = vr::VRSettingsError_None; }
 }
 void SetBoolIfDifferent(const char*, const char* key, bool value) { values[key] = value; }
@@ -86,11 +99,15 @@ void CheckOverrides(const char* label, double renderWidth = 4000, bool expectWri
     if(expectWrite) Check(!calls.empty() && calls.back() == 'E', std::string(label) + ": extras applied last");
 }
 
-void CheckOverlay(bool regions, bool graphs, const char* label) {
+// graphs: 1/0 = effective explicit boolean, -1 = key not written (left to SteamVR).
+void CheckOverlay(bool regions, int graphs, const char* label) {
     Check(values.count("debugRegionColoring") == 1 && values.at("debugRegionColoring") == (regions ? 1.0 : 0.0),
         std::string(label) + ": region coloring has the effective explicit boolean");
-    Check(values.count("showAdvancedGraphs") == 1 && values.at("showAdvancedGraphs") == (graphs ? 1.0 : 0.0),
-        std::string(label) + ": advanced graphs have the effective explicit boolean");
+    if(graphs < 0)
+        Check(values.count("showAdvancedGraphs") == 0, std::string(label) + ": advanced graphs are not written by the driver");
+    else
+        Check(values.count("showAdvancedGraphs") == 1 && values.at("showAdvancedGraphs") == (graphs ? 1.0 : 0.0),
+            std::string(label) + ": explicit advanced graphs key has the effective boolean");
 }
 
 void CheckOverlayRemoved(const char* label) {
@@ -117,14 +134,14 @@ int main() {
     EarlySettingsForTest();
     Check(calls == "RNSPE", "startup writes standard settings before explicit overrides");
     CheckOverrides("startup");
-    CheckOverlay(false, false, "startup overlay OFF");
+    CheckOverlay(false, -1, "startup overlay OFF");
 
     PriorityShim shim;
     calls.clear();
     shim.ActivateSettings();
     Check(calls == "RNSPE", "activation preserves startup ordering");
     CheckOverrides("activation");
-    CheckOverlay(false, false, "activation overlay OFF");
+    CheckOverlay(false, -1, "activation overlay OFF");
     calls.clear(); shim.RunFrameSettings();
     Check(calls.empty(), "unchanged active frame does not rewrite settings");
 
@@ -186,11 +203,11 @@ int main() {
     config.vrlinkDebugOverlay = true;
     calls.clear(); shim.RunFrameSettings();
     Check(calls == "PE", "overlay ON reapplies profile then expert overrides");
-    CheckOverlay(true, true, "overlay ON");
+    CheckOverlay(true, -1, "overlay ON");
     config.vrlinkDebugOverlay = false;
     calls.clear(); shim.RunFrameSettings();
     Check(calls == "PE", "overlay OFF reapplies profile then expert overrides");
-    CheckOverlay(false, false, "overlay OFF");
+    CheckOverlay(false, -1, "overlay OFF");
 
     const auto overlayExtraStart = config.vrlinkExtraKeys.size();
     config.vrlinkExtraKeys.emplace_back("debugRegionColoring", 'b', 1);
@@ -239,7 +256,7 @@ int main() {
     driverConfig.debugMode = false;
     calls.clear(); shim.RunFrameSettings();
     Check(calls == "PE", "master OFF invalidates unchanged effective overlay cache");
-    CheckOverlay(false, false, "master OFF overrides expert overlays");
+    CheckOverlay(false, true, "master OFF gates the region tint but honors the explicit graphs key");
     Check(config.vrlinkExtraKeys == selectedExtras, "master OFF preserves expert selections");
     driverConfig.debugMode = true;
     calls.clear(); shim.RunFrameSettings();
@@ -250,6 +267,40 @@ int main() {
     config.nativeResolution = true; config.customBandwidthMbit = 500;
     calls.clear(); shim.RunFrameSettings();
     Check(calls.empty(), "inactive shim never writes changed settings");
+
+    // 2026-11-30: showAdvancedGraphs belongs to SteamVR (driver_vrlink). The
+    // driver releases its own earlier value and never forces false.
+    const auto resetGraphsScenario = [&](bool debugMode, bool overlay) {
+        driverConfig.debugMode = debugMode;
+        config.vrlinkDebugOverlay = overlay;
+        config.vrlinkExtraKeys.clear();
+        values.erase("debugRegionColoring");
+        values["showAdvancedGraphs"] = 0; // value left behind by driver 2.3.0
+        restoredKeys.clear();
+        calls.clear();
+    };
+    // (a) overlay OFF + Debug Mode OFF: no forced false, only the journal-proven restore.
+    resetGraphsScenario(false, false);
+    EarlySettingsForTest();
+    CheckOverlay(false, -1, "overlay OFF, Debug Mode OFF");
+    Check(Restored("showAdvancedGraphs"), "overlay OFF, Debug Mode OFF: advanced graphs released to SteamVR");
+    // (b) overlay ON + Debug Mode ON: region tint on, graphs untouched by a write.
+    resetGraphsScenario(true, true);
+    EarlySettingsForTest();
+    CheckOverlay(true, -1, "overlay ON, Debug Mode ON");
+    Check(Restored("showAdvancedGraphs"), "overlay ON, Debug Mode ON: advanced graphs released to SteamVR");
+    // (c) explicit showAdvancedGraphs=true with Debug Mode OFF: user opt-in is written
+    // and not restored away by the profile writer.
+    resetGraphsScenario(false, false);
+    config.vrlinkExtraKeys = {{ "showAdvancedGraphs", 'b', 1 }};
+    EarlySettingsForTest();
+    CheckOverlay(false, 1, "explicit graphs key, Debug Mode OFF");
+    Check(!Restored("showAdvancedGraphs"), "explicit graphs key is not restored by the profile writer");
+    // An explicit debugRegionColoring stays gated by Debug Mode while graphs do not.
+    resetGraphsScenario(false, false);
+    config.vrlinkExtraKeys = {{ "debugRegionColoring", 'b', 1 }, { "showAdvancedGraphs", 'b', 1 }};
+    EarlySettingsForTest();
+    CheckOverlay(false, 1, "explicit overlay keys, Debug Mode OFF");
     std::cout << "VRLink extra-key priority: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }
