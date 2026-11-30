@@ -160,6 +160,11 @@ private:
 
 
 	std::string appliedModel;
+	// 2026-11-29: frame-config publish generation at the last TargetModelName()
+	// check. TargetModelName() touches the filesystem (rendermodels directory
+	// scan + exists/last_write_time) whenever renderModelScale != 1.0 or a hand
+	// anchor is set, so it must not run on every RunFrame under driverConfigLock.
+	uint64_t modelCheckGeneration = ~0ull;
 	int iconPollFrames = 0;
 	// activated before its epoch opened (or released when it closed): adopted
 	// from RunFrame once the same ownership registration is open again

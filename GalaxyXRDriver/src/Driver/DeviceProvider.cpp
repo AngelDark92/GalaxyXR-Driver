@@ -19,6 +19,7 @@
 #include "../Helpers/EyeTrackingOutput.h"
 
 #include "../Config/ConfigLoader.h"
+#include "../Config/FrameConfigSnapshot.h"
 
 #include <chrono>
 #include <cmath>
@@ -182,6 +183,9 @@ vr::EVRInitError GalaxyXRDeviceProvider::Init(vr::IVRDriverContext *pDriverConte
 		settings.config = driverConfig.streamFrame;
 		settings.policy = gxr::ResolveSdr10Policy(driverConfig);
 		FrameProcessor::UpdateEncoderSettings(settings);
+		// 2026-11-29: first publish of the lock-free frame-path snapshot,
+		// before any hook can deliver a frame to the shim
+		gxr::frameconfig::PublishLocked();
 	}
 	// vrlink reads its stream/profile keys from steamvr.vrsettings during
 	// its own init, before any HMD Activate; write ours now so the FIRST
@@ -330,6 +334,8 @@ void GalaxyXRDeviceProvider::RunFrame(){
 		
 	// process events that were submitted for this frame.
 	vr::VREvent_t vrevent{};
+	// 2026-11-29: set when this loop changes state the frame-path snapshot carries
+	bool frameConfigDirty = false;
 	while(vr::VRServerDriverHost()->PollNextEvent(&vrevent, sizeof(vr::VREvent_t))){
 		// DebugEventLog(vrevent);
 		if(vrevent.eventType == VREvent_VendorSpecific_ContextCollection){
@@ -365,12 +371,14 @@ void GalaxyXRDeviceProvider::RunFrame(){
 		if(vrevent.eventType == vr::VREvent_DashboardActivated){
 			if(!driverConfigLoader.info.isDashboardOpen){
 				driverConfigLoader.info.isDashboardOpen = true;
+				frameConfigDirty = true;
 				driverConfigLoader.WriteInfo();
 			}
 		}
 		if(vrevent.eventType == vr::VREvent_DashboardDeactivated){
 			if(driverConfigLoader.info.isDashboardOpen){
 				driverConfigLoader.info.isDashboardOpen = false;
+				frameConfigDirty = true;
 				driverConfigLoader.WriteInfo();
 			}
 		}
@@ -382,6 +390,7 @@ void GalaxyXRDeviceProvider::RunFrame(){
 			shim->HandleEvent(vrevent);
 		}
 	}
+	if(frameConfigDirty){ gxr::frameconfig::PublishLocked(); }
 	for(auto shim : shims){
 		if(shim->shimActive){
 			shim->RunFrame();

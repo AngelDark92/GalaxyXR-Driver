@@ -4,6 +4,7 @@
 #include <vector>
 #include <chrono>
 #include "../Config/ConfigLoader.h"
+#include "../Config/FrameConfigSnapshot.h"
 #include "../Config/SdrColorPolicy.h"
 #include "../Config/GameLinkLayoutPolicy.h"
 #include "../Config/StreamTiers.h"
@@ -1535,10 +1536,19 @@ void GalaxyXRControllerShim::RunFrame(){
 	if(!driverConfig.galaxyXr.nativeIdentity){
 		return;
 	}
-	// config hot-reload: swap the model live when the variant changes
-	if(TargetModelName() != appliedModel){
-		ApplyIdentity();
-		return;
+	// config hot-reload: swap the model live when the variant changes.
+	// 2026-11-29: only re-evaluate after a config/info publish (reload), not
+	// every frame: TargetModelName() can scan and stat the rendermodels folder,
+	// which cost ~0.4 ms per RunFrame while holding driverConfigLock.
+	{
+		const uint64_t generation = gxr::frameconfig::PublishGeneration().load(std::memory_order_acquire);
+		if(generation != modelCheckGeneration){
+			modelCheckGeneration = generation;
+			if(TargetModelName() != appliedModel){
+				ApplyIdentity();
+				return;
+			}
+		}
 	}
 	// icon drift poll, ~1 Hz: re-assert if vrlink rewrote the status icons
 	// behind us (see SetDeviceIcons). one property read per second.

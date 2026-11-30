@@ -11,6 +11,7 @@
 #include "../Driver/DriverLog.h"
 #include "StreamTiers.h"
 #include "SdrColorPolicy.h"
+#include "FrameConfigSnapshot.h"
 #include "DebugModePolicy.h"
 #include "ControllerMasterPolicy.h"
 #include "GameLinkLayoutPolicy.h"
@@ -1864,6 +1865,8 @@ void ConfigLoader::ParseConfig(){
 			driverConfigOld = driverConfig;
 			newConfig.debugGeneration = driverConfig.debugGeneration + (gxr::DebugModeChanged(driverConfig, newConfig) ? 1 : 0);
 			driverConfig = newConfig;
+			// 2026-11-29: republish the lock-free frame-path snapshot with the new config
+			gxr::frameconfig::PublishLocked();
 		}
 	}catch(const std::exception& e){
 		DriverLog("Failed to parse config file: %s", e.what());
@@ -2475,8 +2478,10 @@ void ConfigLoader::ReadInfo(){
 		return;
 	}
 	try{
-		std::lock_guard<std::mutex> lock(driverConfigLock);
+		// 2026-11-29: parse the file BEFORE taking driverConfigLock; only the
+		// field assignments need the lock (no disk I/O under the config lock)
 		json data = json::parse(infoFile, nullptr, true, true);
+		std::lock_guard<std::mutex> lock(driverConfigLock);
 		if(data["driverResources"].is_string()){
 			info.driverResources = data["driverResources"].get<std::string>();
 		}
@@ -2506,6 +2511,8 @@ void ConfigLoader::ReadInfo(){
 			info.isDashboardOpen = data["isDashboardOpen"].get<bool>();
 		}
 		info.hasBeenUpdated = true;
+		// 2026-11-29: isDashboardOpen feeds the frame-path snapshot
+		gxr::frameconfig::PublishLocked();
 	}catch(const std::exception& e){
 		DriverLog("Failed to parse info.json: %s", e.what());
 		return;
