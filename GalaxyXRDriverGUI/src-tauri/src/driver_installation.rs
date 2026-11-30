@@ -780,13 +780,13 @@ const VRLINK_SEED_TUNING_SECTIONS: [&str; 1] = ["vrlink_xrvst2ue"];
 const VRLINK_SEED_CAPABILITY_SECTIONS: [&str; 1] = ["vrlink_xrvst2ue"];
 
 fn seed_vrlink_defaults(ctx: &Context) -> Result<()> {
-    let tuning: [(&str, Value); 12] = [
+    let tuning: [(&str, Value); 11] = [
         ("renderWidth", json!(VRLINK_SEED_RENDER_WIDTH)), ("renderHeight", json!(VRLINK_SEED_RENDER_HEIGHT)),
         ("overrideRenderWidth", json!(VRLINK_SEED_RENDER_WIDTH)), ("overrideRenderHeight", json!(VRLINK_SEED_RENDER_HEIGHT)),
         ("encodeWidth", json!(VRLINK_SEED_ENCODE_WIDTH)), ("streamFormatWidth", json!(VRLINK_SEED_STREAM_FORMAT_WIDTH)),
         ("automaticStreamFormatWidth", json!(false)), ("automaticBandwidth", json!(false)),
         ("recommendedBandwidthMbit", json!(VRLINK_SEED_BANDWIDTH_MBIT)), ("targetBandwidth", json!(VRLINK_SEED_BANDWIDTH_MBIT)),
-        ("debugRegionColoring", json!(false)), ("showAdvancedGraphs", json!(false)),
+        ("debugRegionColoring", json!(false)),
     ];
     let capability: [(&str, Value); 8] = [
         ("supports10bit", json!(false)),

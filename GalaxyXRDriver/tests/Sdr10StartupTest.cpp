@@ -234,12 +234,48 @@ int main() {
     }
     GeometryRequests();
     for(bool profile:{false,true}) {
-        ResetOverlay(profile,1,1);
+        // 2026-11-30: Debug Mode OFF gates the region tint only. An explicit
+        // showAdvancedGraphs key is the user's opt-in and is written.
+        ResetOverlay(profile,1,0);
         driverConfig.debugMode=false;
         driverConfig.galaxyXr.vrlinkDebugOverlay=true;
         driverConfig.galaxyXr.vrlinkExtraKeys={{"debugRegionColoring",'b',1.0},{"showAdvancedGraphs",'b',1.0}};
         GalaxyXR_EarlyApplyVrlinkSettings();
-        CheckOverlay(gxr::VrlinkTuningSections(profile),0,0,"Debug Mode OFF gates stored overlay requests");
+        CheckOverlay(gxr::VrlinkTuningSections(profile),0,1,"Debug Mode OFF gates the region tint, explicit graphs key is honored");
+        // Without an explicit key the driver leaves showAdvancedGraphs alone.
+        ResetOverlay(profile,1,0);
+        driverConfig.debugMode=false;
+        driverConfig.galaxyXr.vrlinkDebugOverlay=true;
+        GalaxyXR_EarlyApplyVrlinkSettings();
+        CheckOverlay(gxr::VrlinkTuningSections(profile),0,0,"Debug Mode OFF without an explicit key never forces graphs");
+    }
+    // Driver 2.3.0 forced showAdvancedGraphs into the per-headset section, where
+    // it beats SteamVR's driver_vrlink toggle. The journaled value is released
+    // (original restored), a later user edit or an un-journaled value is kept.
+    for(bool profile:{false,true}) for(int original:{-1,0,1}) for(bool debugMode:{false,true}) for(bool overlay:{false,true}) {
+        // ApplyDebugModePolicy forces the overlay off while Debug Mode is off.
+        if(!debugMode&&overlay) continue;
+        ResetOverlay(profile,-1,original);
+        driverConfig.debugMode=debugMode;
+        driverConfig.galaxyXr.vrlinkDebugOverlay=overlay;
+        const auto sections=gxr::VrlinkTuningSections(profile);
+        for(const auto& section:sections) fakejournal::SetBool(section.c_str(),"showAdvancedGraphs",overlay&&debugMode);
+        GalaxyXR_EarlyApplyVrlinkSettings();
+        CheckKeyOriginal(sections,"showAdvancedGraphs",original,"legacy forced graphs value is released to the original");
+        const int quiet=writes;
+        GalaxyXR_EarlyApplyVrlinkSettings();
+        Check(writes==quiet,"graphs release is idempotent");
+        // The driver writes the region tint itself, never the graphs.
+        CheckKeyOriginal(sections,"debugRegionColoring",overlay&&debugMode?1:0,"region tint follows overlay and Debug Mode");
+    }
+    for(bool profile:{false,true}) {
+        ResetOverlay(profile,-1,-1);
+        driverConfig.debugMode=true;
+        const auto sections=gxr::VrlinkTuningSections(profile);
+        for(const auto& section:sections) fakejournal::SetBool(section.c_str(),"showAdvancedGraphs",false);
+        for(const auto& section:sections) settings[section]["showAdvancedGraphs"]=true; // user edit after our write
+        GalaxyXR_EarlyApplyVrlinkSettings();
+        CheckKeyOriginal(sections,"showAdvancedGraphs",1,"user edit of showAdvancedGraphs is never reverted");
     }
     // Cold-start and ON -> OFF, all identity routes, legacy stored true,
     // original absent/false/true, idempotence and uninstall restoration.
@@ -299,23 +335,24 @@ int main() {
         CheckOriginal(gxr::VrlinkCapabilitySections(true,""),deleted?-1:1,"recovery preserves later user edit");
     }
 
-    // 2026-09-25: debug overlay OFF must be an explicit journaled false,
-    // including when either original was true. Recovery alone is not OFF.
+    // 2026-09-25: the region tint OFF must be an explicit journaled false,
+    // including when its original was true. Recovery alone is not OFF.
+    // 2026-11-30: showAdvancedGraphs is not driver-owned; its original stays.
     for(bool profile:{false,true}) for(int regionsOriginal:{-1,0,1}) for(int graphsOriginal:{-1,0,1}) {
         ResetOverlay(profile,regionsOriginal,graphsOriginal);
         const auto sections=gxr::VrlinkTuningSections(profile);
         driverConfig.galaxyXr.vrlinkDebugOverlay=false;
         GalaxyXR_EarlyApplyVrlinkSettings();
-        CheckOverlay(sections,0,0,"overlay cold OFF");
+        CheckOverlay(sections,0,graphsOriginal,"overlay cold OFF");
         driverConfig.galaxyXr.vrlinkDebugOverlay=true;
         GalaxyXR_EarlyApplyVrlinkSettings();
-        CheckOverlay(sections,1,1,"overlay ON");
+        CheckOverlay(sections,1,graphsOriginal,"overlay ON");
         const int onWrites=writes;
         GalaxyXR_EarlyApplyVrlinkSettings();
         Check(writes==onWrites,"repeated overlay ON startup is idempotent");
         driverConfig.galaxyXr.vrlinkDebugOverlay=false;
         GalaxyXR_EarlyApplyVrlinkSettings();
-        CheckOverlay(sections,0,0,"overlay ON -> OFF");
+        CheckOverlay(sections,0,graphsOriginal,"overlay ON -> OFF");
         const int offWrites=writes;
         GalaxyXR_EarlyApplyVrlinkSettings();
         Check(writes==offWrites,"repeated overlay OFF startup is idempotent");

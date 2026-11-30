@@ -20,6 +20,9 @@ bool hasLoggedConfigFileNotFound = false;
 std::string testFolder;
 std::string GetConfigFolder() { return testFolder; }
 void DriverLog(const char*, ...) {}
+// Frame-config snapshot publishing is not under test here; the production
+// ParseConfig commit calls it.
+namespace gxr { namespace frameconfig { inline void PublishLocked() {} } }
 #include "ParseConfig.generated.h"
 int checks = 0, failures = 0;
 void Check(bool condition, const char* label) {

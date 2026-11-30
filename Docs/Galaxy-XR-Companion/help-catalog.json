@@ -410,8 +410,8 @@
   {
     "source": "features/debug-page.ts",
     "originalLine": 72,
-    "summary": "Show the encoder's diagnostic overlay. Turn it off for normal play after collecting the information you need.",
-    "details": "Displays a coloured overlay on the foveated area and the streamer's advanced graphs (encode time, RFOV %). Diagnostic only; takes effect at the next connect.\n\nValue: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side — writes the vrlink debug overlay keys; needs the NVENC Tap and a reconnect."
+    "summary": "Tint the foveated regions of the stream in colour. Turn it off for normal play after collecting the information you need.",
+    "details": "Only the coloured region tint is controlled here. Advanced graphs are toggled in SteamVR Settings > Steam Link > 'Show advanced graphs'. Diagnostic only; takes effect at the next connect.\n\nValue: galaxyXr.vrlinkDebugOverlay (settings.json). SteamVR side — writes the vrlink debugRegionColoring key; needs the NVENC Tap and a reconnect."
   },
   {
     "source": "features/debug-page.ts",
