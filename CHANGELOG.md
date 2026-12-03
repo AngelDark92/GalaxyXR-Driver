@@ -6,6 +6,12 @@ New release entries are generated from commits on `main` and `dev`: `fix:` bumps
 version, `feat:` bumps the minor version, and `rework:` bumps the major version. See
 [the release workflow guide](Docs/Galaxy-XR-Companion/GITHUB-ACTIONS-RELEASE.md).
 
+## [2.3.2-dev.1] - 2026-12-03
+
+### Fixes
+
+- nvenc-tap: translate every 11.1 pic param field (`ff30ced`)
+
 ## [2.3.1] - 2026-11-30
 
 ### Fixes
