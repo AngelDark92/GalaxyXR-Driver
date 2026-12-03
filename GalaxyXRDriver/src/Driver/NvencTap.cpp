@@ -2,6 +2,7 @@
 #include "NvencTap.h"
 #include "NvencPostPack.h"
 #include "NvencFrameProbe.h"
+#include "NvencPicParamsAbi.h"
 #include "CurveMath.h"
 #include "DriverLog.h"
 #ifdef VENDOR_GALAXYXR
@@ -476,14 +477,17 @@ void PublishFailure(void* encoder, const NvencTapConfig& cfg, NVENCSTATUS status
 std::mutex upgradedLock;
 std::set<void*> upgradedSessions;         // encoder handles opened as 12.1
 std::map<void*, int> sessionCodecs;       // guarded by upgradedLock
+// codec vrlink itself asked for (its per-picture structs are built for it);
+// differs from sessionCodecs only when a codec override rewrote the session
+std::map<void*, int> sessionCallerCodecs; // guarded by upgradedLock
 std::atomic<bool> sessionUpgradeRejected{false};
 std::atomic<int> sessionNoteLogged{0};
 // fresh-connect split deferral (2026-10-18): one-shot explanation per process
 std::atomic<int> splitInitDeferLogged{0};
 constexpr uint32_t kApi111 = 11u | (1u << 24);
-// sizes of the two structs that grew 11.1 -> 12.1 (x64, both compilers use
-// natural alignment for these; verified by compiling both headers)
-constexpr size_t kPicParams11Size = 3344;   // 12.1: 3360
+// NV_ENC_PIC_PARAMS grew 11.1 -> 12.1 (3344 -> 3360): see NvencPicParamsAbi.h.
+// NV_ENC_LOCK_BITSTREAM grew too (x64, natural alignment; both real headers
+// are measured by tools/Test-NvencAbi.ps1)
 constexpr size_t kLockBitstream11Size = 1544; // 12.1: 1552
 constexpr size_t kScratch = 4096;
 
@@ -656,6 +660,7 @@ void Defer(uint32_t bit){
 // to vrlink can never be called before the function it forwards to is visible.
 std::atomic<void*> realCreateInstance{nullptr};
 void ForgetSessionCaches(void* encoder); // capability / preset caches (defined with presetCache)
+void ForgetPicAdaptReports(void* encoder); // once-per-session ABI adapter notes (defined with CopyPicParams111To121)
 void ForgetSessionBookkeeping(void* encoder){
 	bool orphan;
 	{
@@ -666,8 +671,10 @@ void ForgetSessionBookkeeping(void* encoder){
 		const size_t upgraded = upgradedSessions.erase(encoder);
 		orphan = records != 0 || upgraded != 0;
 		sessionCodecs.erase(encoder);
+		sessionCallerCodecs.erase(encoder);
 		sessionApiVersion.erase(encoder);
 	}
+	ForgetPicAdaptReports(encoder);
 	ForgetSessionCaches(encoder);
 	if(EraseSessionResources(encoder)){ orphan = true; } // also releases their post-pack cache entries
 	if(orphan){ Defer(DeferredOrphanReused); }
@@ -695,55 +702,129 @@ void RetagInitParams(Retag &r, NV_ENC_INITIALIZE_PARAMS* p){
 	if(p->encodeConfig){ r.add(&p->encodeConfig->version, 8, true); r.add(&p->encodeConfig->rcParams.version, 1, false); }
 }
 
-// NV_ENC_PIC_PARAMS 11.1 -> 12.1 explicit field copy (the session retag
-// presents a 12.1 ABI to the driver). The old raw byte copy assumed the
-// caller's first kPicParams11Size bytes match the modern struct; they do
-// not: the AV1 union member grew codecPicParams (11.1 1536 -> 12.1 1552),
-// shifting every field from meHintCountsPerBlock on by +16 (qpDeltaMap
-// 1696 -> 1712), and the vendored 13.1 header disagrees with BOTH again
-// (union 1544: meHintCountsPerBlock/meExternalHints at 1624/1656).
-// Measured with the portable cl against the 11.1, 12.1 and vendored
-// headers (builds/GalaxyXR-Driver/build/picparams-geometry-20261015):
-//   * offsets 0..79 are identical in all three eras -> copy by name;
-//   * qpDeltaMap/qpDeltaMapSize: read at the 11.1 offsets (1696/1704; the
-//     reference repo's legacy_picture.cpp static_asserts 1696 the same
-//     way) and written through the vendored members — 13.1 and 12.1 agree
-//     exactly there (1712/1720), which is the slot the driver reads;
-//   * meHintCountsPerBlock/meExternalHints moved in every era, vrlink
-//     passes neither, and the old copy effectively delivered zeros for
-//     them: left zero;
-//   * codecPicParams (union content is era-specific) and every field after
-//     qpDeltaMapSize: left zero (the byte copy only ever misplaced those).
-constexpr size_t kQpDeltaMap11Offset = 1696;      // 11.1 layout, sizeof = 3344
-constexpr size_t kQpDeltaMapSize11Offset = kQpDeltaMap11Offset + 8; // 1704
-static_assert(offsetof(NV_ENC_PIC_PARAMS, inputWidth) == 4 && offsetof(NV_ENC_PIC_PARAMS, inputTimeStamp) == 24
-	&& offsetof(NV_ENC_PIC_PARAMS, inputBuffer) == 40 && offsetof(NV_ENC_PIC_PARAMS, bufferFmt) == 64
-	&& offsetof(NV_ENC_PIC_PARAMS, pictureStruct) == 68 && offsetof(NV_ENC_PIC_PARAMS, pictureType) == 72
-	&& offsetof(NV_ENC_PIC_PARAMS, codecPicParams) == 80, "PIC_PARAMS 11.1/12.1/13.1 common prefix moved");
-static_assert(offsetof(NV_ENC_PIC_PARAMS, qpDeltaMap) == 1712 && offsetof(NV_ENC_PIC_PARAMS, qpDeltaMapSize) == 1720,
+// NV_ENC_INITIALIZE_PARAMS is retagged in place, not copied. Measured against
+// the real 11.1 and 12.1 headers (tools/Test-NvencAbi.ps1): every 11.1 member is
+// at the same place except the tail of the bitfield word that follows
+// enablePTD. Bits 0..4 (reportSliceOffsets, enableSubFrameWrite,
+// enableExternalMEHints, enableMEOnlyMode, enableWeightedPrediction) match;
+// 12.1 inserts splitEncodeMode:4 at bit 5, so 11.1's enableOutputInVidmem (bit
+// 5) and reservedBitFields would reach the driver as split mode and as
+// enableOutputInVidmem / enableReconFrameOutput / enableOutputStats. Forwarding
+// that would switch on a different encoder feature, so it is refused.
+static_assert(offsetof(NV_ENC_INITIALIZE_PARAMS, enablePTD) + 4 == NvencPicAbi::kInitFlagsWordOffset
+	&& offsetof(NV_ENC_INITIALIZE_PARAMS, maxMEHintCountsPerBlock) == 104,
+	"NV_ENC_INITIALIZE_PARAMS 11.1/12.1/13.1 layout moved (the flags word is read at enablePTD + 4)");
+std::string InitFlagsHazard(const NV_ENC_INITIALIZE_PARAMS* p){
+	if(!p){ return std::string(); }
+	const uint32_t word = *((const uint32_t*)&p->enablePTD + 1);
+	if((word >> NvencPicAbi::kInitFlagsSharedBits) == 0){ return std::string(); }
+	char text[320];
+	snprintf(text, sizeof(text), "The NVENC Tap cannot forward vrlink's 11.1 NV_ENC_INITIALIZE_PARAMS: flags word 0x%08x has bits set at or above bit 5 (enableOutputInVidmem / reservedBitFields), which the upgraded 12.1 session reads as splitEncodeMode, enableOutputInVidmem, enableReconFrameOutput or enableOutputStats; the request was not passed to NVENC.", (unsigned)word);
+	return text;
+}
+
+// NV_ENC_PIC_PARAMS 11.1 -> 12.1 (the session retag presents a 12.1 ABI to
+// the driver). vrlink's struct is the 11.1 layout; the translation table in
+// NvencPicParamsAbi.h assigns every 11.1 byte a fate, and the ABI test
+// (tools/Test-NvencAbi.ps1) checks it against the real 11.1 and 12.1 headers.
+// The offsets live there, not here. Per-frame bytes that cannot be carried
+// are reported once per session, never dropped silently.
+//
+// Rewrites version, then copies. Only called for an Upgraded session whose
+// caller struct is 11.1-versioned (see the Is111 gates at the call sites).
+constexpr size_t kQpDeltaMap11Offset = NvencPicAbi::kQpDeltaMap11Offset;          // 11.1 layout, sizeof = 3344
+constexpr size_t kQpDeltaMapSize11Offset = NvencPicAbi::kQpDeltaMapSize11Offset;  // 1704
+static_assert(NvencPicAbi::kSize12 <= kScratch && sizeof(NV_ENC_PIC_PARAMS) <= kScratch, "pic params scratch too small");
+// the vendored 13.1 members are only used for the slot the driver reads: 12.1
+// and 13.1 agree exactly on qpDeltaMap/qpDeltaMapSize
+static_assert(offsetof(NV_ENC_PIC_PARAMS, qpDeltaMap) == NvencPicAbi::kQpDeltaMap12Offset
+	&& offsetof(NV_ENC_PIC_PARAMS, qpDeltaMapSize) == NvencPicAbi::kQpDeltaMapSize12Offset,
 	"PIC_PARAMS 12.1/13.1 qpDeltaMap slot moved (the 11.1->12.1 copy assumes it)");
 
-NV_ENC_PIC_PARAMS* CopyPicParams111To121(const NV_ENC_PIC_PARAMS* caller, NV_ENC_PIC_PARAMS* out){
-	const unsigned char* raw = (const unsigned char*)caller;
-	*out = NV_ENC_PIC_PARAMS{}; // zero first: fields without an 11.1 counterpart stay 0
+std::mutex picAdaptLock;
+std::set<std::pair<void*, size_t>> picAdaptReported; // (encoder, 11.1 offset of the region), guarded by picAdaptLock
+void ForgetPicAdaptReports(void* encoder){
+	std::lock_guard<std::mutex> g(picAdaptLock);
+	for(auto it = picAdaptReported.begin(); it != picAdaptReported.end();){
+		if(it->first == encoder){ it = picAdaptReported.erase(it); }else{ ++it; }
+	}
+}
+const char* CodecLabel(int codec){ return codec == 0 ? "HEVC" : codec == 1 ? "H264" : codec == 2 ? "AV1" : "unknown"; }
+// One DriverLog line per (session, region). Naming the NVENC Tap as the cause:
+// the bytes were in vrlink's 11.1 picture parameters and the 12.1 session the
+// tap opened has no slot for them (they are delivered as zeros).
+void ReportPicAdaptHazards(void* encoder, const NvencPicAbi::Hazard* hazards, size_t count, int callerCodec, int sessionCodec){
+	for(size_t i = 0; i < count; i++){
+		const NvencPicAbi::Hazard& h = hazards[i];
+		{
+			std::lock_guard<std::mutex> g(picAdaptLock);
+			if(!picAdaptReported.insert({ encoder, h.offset11 }).second){ continue; }
+		}
+		if(h.span->meHint){
+			DriverLog("NvencTap: ABI adapter: the NVENC Tap's AV1 codec override did not forward vrlink's per-picture external ME hint field %s (11.1 offset %zu..%zu): 16x16-block hints have no AV1 form (caller codec %s, session codec %s)",
+				h.span->name, h.offset11, h.offset11 + h.span->size, CodecLabel(callerCodec), CodecLabel(sessionCodec));
+			continue;
+		}
+		DriverLog("NvencTap: ABI adapter: vrlink's 11.1 NV_ENC_PIC_PARAMS carries nonzero bytes in %s%s at offset %zu..%zu (first nonzero at +%zu) that the upgraded 12.1 session cannot receive (caller codec %s, session codec %s); the NVENC Tap delivers them to NVENC as zero",
+			h.codecRow ? "codecPicParams." : "", h.span->name, h.offset11, h.offset11 + h.span->size, h.firstNonzero - h.offset11,
+			CodecLabel(callerCodec), CodecLabel(sessionCodec));
+	}
+}
+
+int SessionCodecOf(void* encoder);       // defined with SetSessionCodec below
+int SessionCallerCodecOf(void* encoder);
+// Translate a caller's 11.1 NV_ENC_PIC_PARAMS into the 12.1 scratch `out`.
+NV_ENC_PIC_PARAMS* CopyPicParams111To121(void* encoder, const NV_ENC_PIC_PARAMS* caller, NV_ENC_PIC_PARAMS* out){
+	const int callerCodec = SessionCallerCodecOf(encoder), sessionCodec = SessionCodecOf(encoder);
+	NvencPicAbi::Hazard hazards[NvencPicAbi::kMaxHazards];
+	const size_t n = NvencPicAbi::Translate((const unsigned char*)caller, (unsigned char*)out, callerCodec, sessionCodec, hazards);
 	out->version = Tag121(6, true); // the existing 11.1 -> 12.1 retag
-	out->inputWidth = caller->inputWidth;
-	out->inputHeight = caller->inputHeight;
-	out->inputPitch = caller->inputPitch;
-	out->encodePicFlags = caller->encodePicFlags;
-	out->frameIdx = caller->frameIdx;
-	out->inputTimeStamp = caller->inputTimeStamp;
-	out->inputDuration = caller->inputDuration;
-	out->inputBuffer = caller->inputBuffer;         // stays null on the EOS/flush calls
-	out->outputBitstream = caller->outputBitstream; // ditto
-	out->completionEvent = caller->completionEvent;
-	out->bufferFmt = caller->bufferFmt;
-	out->pictureStruct = caller->pictureStruct;
-	out->pictureType = caller->pictureType;
-	out->qpDeltaMap = *(int8_t* const*)(raw + kQpDeltaMap11Offset);
-	out->qpDeltaMapSize = *(const uint32_t*)(raw + kQpDeltaMapSize11Offset);
+	if(n){ ReportPicAdaptHazards(encoder, hazards, n, callerCodec, sessionCodec); }
 	return out;
 }
+// Per-picture half of DropExternalMeHints for a session whose caller struct is
+// passed through untranslated (a session vrlink opened itself at 12.x / 13.x):
+// the caller's hint fields are zeroed for the NVENC call and put back on scope
+// exit, so vrlink's struct is never changed. 11.1-versioned structs take the
+// NvencPicAbi::Translate path instead.
+struct MeHintScrub {
+	unsigned char* counts = nullptr; unsigned char* hints = nullptr; unsigned char* dist = nullptr;
+	unsigned char savedCounts[32]{}, savedHints[8]{}, savedDist[4]{};
+	MeHintScrub(void* encoder, NV_ENC_PIC_PARAMS* params){
+		if(!params || Is111(params->version)){ return; }
+		if(!NvencPicAbi::DropsMeHints(SessionCallerCodecOf(encoder), SessionCodecOf(encoder))){ return; }
+		unsigned char* raw = (unsigned char*)params;
+		const uint32_t major = params->version & 0xFFFFu; // ApiMajor, defined further down
+		if(major == 12){ // 12.1 layout (measured by tools/Test-NvencAbi.ps1)
+			counts = raw + NvencPicAbi::kMeHintCounts12Offset; hints = raw + NvencPicAbi::kMeExternalHints12Offset; dist = raw + NvencPicAbi::kMeHintRefPicDist12Offset;
+		}else if(major >= 13){ // vendored 13.1 members
+			static_assert(sizeof(((NV_ENC_PIC_PARAMS*)nullptr)->meHintCountsPerBlock) == 32 && sizeof(((NV_ENC_PIC_PARAMS*)nullptr)->meExternalHints) == 8
+				&& sizeof(((NV_ENC_PIC_PARAMS*)nullptr)->meHintRefPicDist) == 4, "ME hint member sizes moved");
+			counts = (unsigned char*)&params->meHintCountsPerBlock; hints = (unsigned char*)&params->meExternalHints; dist = (unsigned char*)&params->meHintRefPicDist;
+		}else{ return; }
+		bool any = false;
+		for(size_t i = 0; i < 32; i++){ if(counts[i]){ any = true; } }
+		for(size_t i = 0; i < 8; i++){ if(hints[i]){ any = true; } }
+		for(size_t i = 0; i < 4; i++){ if(dist[i]){ any = true; } }
+		if(!any){ counts = hints = dist = nullptr; return; }
+		memcpy(savedCounts, counts, 32); memcpy(savedHints, hints, 8); memcpy(savedDist, dist, 4);
+		memset(counts, 0, 32); memset(hints, 0, 8); memset(dist, 0, 4);
+		bool first;
+		{
+			std::lock_guard<std::mutex> g(picAdaptLock);
+			first = picAdaptReported.insert({ encoder, (size_t)-2 }).second;
+		}
+		if(first){
+			DriverLog("NvencTap: ABI adapter: the NVENC Tap's AV1 codec override did not forward vrlink's per-picture external ME hints (meHintCountsPerBlock, meExternalHints, meHintRefPicDist): 16x16-block hints have no AV1 form (caller struct api %u)", major);
+		}
+	}
+	~MeHintScrub(){
+		if(!counts){ return; }
+		memcpy(counts, savedCounts, 32); memcpy(hints, savedHints, 8); memcpy(dist, savedDist, 4);
+	}
+	MeHintScrub(const MeHintScrub&) = delete;
+	MeHintScrub& operator=(const MeHintScrub&) = delete;
+};
 std::atomic<int> initLogged{0};
 std::atomic<int> reconfLogged{0};
 std::atomic<int> registerLogged{0};
@@ -784,10 +865,18 @@ int CodecOfGuid(const GUID &g){
 	if(IsHevc(g)){ return 0; }
 	return -1;
 }
-void SetSessionCodec(void* encoder, int codec){
+// callerCodec: the codec vrlink's own structs were built for; -1 = same as codec
+void SetSessionCodec(void* encoder, int codec, int callerCodec = -1){
 	if(!encoder || codec < 0){ return; }
 	std::lock_guard<std::mutex> g(upgradedLock);
 	sessionCodecs[encoder] = codec;
+	sessionCallerCodecs[encoder] = callerCodec < 0 ? codec : callerCodec;
+}
+int SessionCallerCodecOf(void* encoder){
+	if(!encoder){ return -1; }
+	std::lock_guard<std::mutex> g(upgradedLock);
+	std::map<void*, int>::const_iterator it = sessionCallerCodecs.find(encoder);
+	return it == sessionCallerCodecs.end() ? -1 : it->second;
 }
 int SessionCodecOf(void* encoder){
 	if(!encoder){ return -1; }
@@ -1091,7 +1180,16 @@ struct Snapshot {
 	// H.264 caller (no swap) relies on this copy in Restore, like idrPeriod.
 	bool h264CfgCaptured = false;
 	NV_ENC_CONFIG_H264 h264Cfg{};
+	// AV1 codec override: vrlink's external ME hint request that was cleared
+	// for the call (see DropExternalMeHints); Restore puts the caller's bytes back
+	bool meHintsDropped = false;
+	bool meHintEnableWasSet = false;
+	unsigned char meHintCounts[32]{};   // original maxMEHintCountsPerBlock[0..1] (2 x 16 bytes)
 };
+constexpr size_t kMeHintCountsOffset = offsetof(NV_ENC_INITIALIZE_PARAMS, maxMEHintCountsPerBlock); // 104 in 11.1, 12.1 and 13.1
+constexpr size_t kMeHintCountsBytes = 32;
+static_assert(sizeof(((NV_ENC_INITIALIZE_PARAMS*)nullptr)->maxMEHintCountsPerBlock) == kMeHintCountsBytes, "maxMEHintCountsPerBlock size moved");
+constexpr uint32_t kExternalMeHintsFlag = 1u << 2; // flags word bit 2, identical in 11.1 and 12.1
 const GUID* PresetGuid(int p){
 	switch(p){ case 1: return &NV_ENC_PRESET_P1_GUID; case 2: return &NV_ENC_PRESET_P2_GUID; case 3: return &NV_ENC_PRESET_P3_GUID;
 		case 4: return &NV_ENC_PRESET_P4_GUID; case 5: return &NV_ENC_PRESET_P5_GUID; case 6: return &NV_ENC_PRESET_P6_GUID;
@@ -1200,6 +1298,15 @@ void Describe(const char* tag, const NV_ENC_INITIALIZE_PARAMS* p, bool full){
 		tag, ApiMajor(p->version), StructVer(p->version), p->encodeWidth, p->encodeHeight, p->darWidth, p->darHeight,
 		p->frameRateNum, p->frameRateDen, IsHevc(p->encodeGUID) ? "HEVC" : IsH264(p->encodeGUID) ? "H264" : "?",
 		PresetName(p->presetGUID), (unsigned)p->tuningInfo, p->enableEncodeAsync, p->enablePTD, p->enableOutputInVidmem, (unsigned)p->bufferFormat);
+	// features that need per-picture data (NV_ENC_PIC_PARAMS hints, weights, ...):
+	// bits 0..4 of the flags word and maxMEHintCountsPerBlock sit at the same
+	// place in the 11.1 and 12.1 layouts (verified by tools/Test-NvencAbi.ps1)
+	DriverLog("NvencTap:   requested features: externalMEHints=%u meOnly=%u weightedPred=%u subFrameWrite=%u sliceOffsets=%u maxMEHints L0(16x16/16x8/8x16/8x8)=%u/%u/%u/%u L1=%u/%u/%u/%u",
+		p->enableExternalMEHints, p->enableMEOnlyMode, p->enableWeightedPrediction, p->enableSubFrameWrite, p->reportSliceOffsets,
+		p->maxMEHintCountsPerBlock[0].numCandsPerBlk16x16, p->maxMEHintCountsPerBlock[0].numCandsPerBlk16x8,
+		p->maxMEHintCountsPerBlock[0].numCandsPerBlk8x16, p->maxMEHintCountsPerBlock[0].numCandsPerBlk8x8,
+		p->maxMEHintCountsPerBlock[1].numCandsPerBlk16x16, p->maxMEHintCountsPerBlock[1].numCandsPerBlk16x8,
+		p->maxMEHintCountsPerBlock[1].numCandsPerBlk8x16, p->maxMEHintCountsPerBlock[1].numCandsPerBlk8x8);
 	if(!c){ DriverLog("NvencTap:   encodeConfig = null (preset defaults)"); return; }
 	const NV_ENC_RC_PARAMS &rc = c->rcParams;
 	DriverLog("NvencTap:   cfg v=%u gop=%u intervalP=%d rc=%s avg=%.1fM max=%.1fM vbv=%.2fMbit init=%u minQP=%u/%u maxQP=%u/%u AQ=%u(%u) tAQ=%u lookahead=%u(%u) multipass=%u zeroReorder=%u nonRefP=%u",
@@ -1334,6 +1441,44 @@ bool ApplyCodecOverride(void* encoder, NV_ENC_INITIALIZE_PARAMS* p, const NvencT
 	return true;
 }
 
+// AV1 codec override only. vrlink's external ME hints are 16x16-block hints
+// (NVENC_EXTERNAL_ME_HINT); AV1 takes superblock hints
+// (NVENC_EXTERNAL_ME_SB_HINT), so the request has no AV1 form. Instead of
+// letting NVENC reject the session or the first P frame, the enable bit and the
+// per-block candidate counts are cleared for the call and the drop is logged
+// once per session. HEVC and H.264 sessions (including an HEVC -> H.264 swap)
+// never get here. Restore returns the caller's bytes. Per picture the same
+// rule is in NvencPicAbi::DropsMeHints / MeHintScrub.
+bool DropExternalMeHints(void* encoder, NV_ENC_INITIALIZE_PARAMS* p, Snapshot &snap, char* &w, size_t whatLen, const char* what, bool log){
+	uint32_t* flags = (uint32_t*)&p->enablePTD + 1;
+	unsigned char* counts = (unsigned char*)p + kMeHintCountsOffset;
+	bool requested = (*flags & kExternalMeHintsFlag) != 0;
+	for(size_t i = 0; i < kMeHintCountsBytes; i++){ if(counts[i]){ requested = true; } }
+	if(!requested){ return false; }
+	const unsigned enable = (*flags & kExternalMeHintsFlag) ? 1u : 0u;
+	const auto& l0 = p->maxMEHintCountsPerBlock[0]; const auto& l1 = p->maxMEHintCountsPerBlock[1];
+	const unsigned c0[4] = { l0.numCandsPerBlk16x16, l0.numCandsPerBlk16x8, l0.numCandsPerBlk8x16, l0.numCandsPerBlk8x8 };
+	const unsigned c1[4] = { l1.numCandsPerBlk16x16, l1.numCandsPerBlk16x8, l1.numCandsPerBlk8x16, l1.numCandsPerBlk8x8 };
+	snap.meHintsDropped = true; snap.meHintEnableWasSet = enable != 0;
+	memcpy(snap.meHintCounts, counts, kMeHintCountsBytes);
+	*flags &= ~kExternalMeHintsFlag;
+	memset(counts, 0, kMeHintCountsBytes);
+	w += snprintf(w, WhatRem(w, what, whatLen), "ME hints dropped for AV1 (enableExternalMEHints %u->0, counts L0 %u/%u/%u/%u L1 %u/%u/%u/%u->0); ",
+		enable, c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]);
+	if(log){
+		bool first;
+		{
+			std::lock_guard<std::mutex> g(picAdaptLock);
+			first = picAdaptReported.insert({ encoder, (size_t)-1 }).second;
+		}
+		if(first){
+			DriverLog("NvencTap: the NVENC Tap's AV1 codec override dropped vrlink's external ME hints: its 16x16-block hints have no AV1 form (AV1 takes NVENC_EXTERNAL_ME_SB_HINT). Requested enableExternalMEHints=%u, maxMEHintCountsPerBlock L0 16x16/16x8/8x16/8x8=%u/%u/%u/%u L1=%u/%u/%u/%u; NVENC receives hints disabled and zero counts, and no per-picture hint data is forwarded.",
+				enable, c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]);
+		}
+	}
+	return true;
+}
+
 // returns true if anything was changed. record=false (closed-epoch session)
 // still applies every override but leaves the diagnostic policy/RC state alone.
 bool ApplyOverrides(void* encoder, NV_ENC_INITIALIZE_PARAMS* p, const NvencTapConfig &cfg, Snapshot &snap, char* what, size_t whatLen, bool initializing, bool record = true){
@@ -1402,6 +1547,7 @@ bool ApplyOverrides(void* encoder, NV_ENC_INITIALIZE_PARAMS* p, const NvencTapCo
 	bool changed = false;
 	char* w = what;
 	if(ApplyCodecOverride(encoder, p, cfg, snap, w, whatLen, what)){ changed = true; }
+	if(snap.codecSwapped && snap.codecTarget == 2 && DropExternalMeHints(encoder, p, snap, w, whatLen, what, record)){ changed = true; }
 	int presetWanted = cfg.preset;
 	if(presetWanted == 0 && cfg.presetAuto){
 		if(cfg.codec == 1){
@@ -1619,7 +1765,7 @@ bool ApplyOverrides(void* encoder, NV_ENC_INITIALIZE_PARAMS* p, const NvencTapCo
 		}else if(ApiMajor(p->version) >= 12 && StructVer(p->version) >= 6 && p->splitEncodeMode != mode){
 			// native field (a future vrlink built against 12.1+)
 			w += snprintf(w, WhatRem(w, what, whatLen), "SPLIT %u->%u; ", p->splitEncodeMode, mode);
-			*initFlags = (snap.initFlags & ~(0xFu << 5)) | (mode << 5);
+			*initFlags = (*initFlags & ~(0xFu << 5)) | (mode << 5); // current word: keeps an earlier ME-hint clear
 			snap.split = true; snap.splitModeApplied = mode; changed = true;
 		}
 	}else if(cfg.splitMode > 0 && IsH264(p->encodeGUID)){
@@ -1856,6 +2002,11 @@ void Restore(const Snapshot &snap){
 	if(snap.split){
 		snap.initPtr->version = snap.initVer; snap.cfgPtr->version = snap.cfgVer;
 		*((uint32_t*)&snap.initPtr->enablePTD + 1) = snap.initFlags;
+	}
+	if(snap.meHintsDropped){
+		uint32_t* flags = (uint32_t*)&snap.initPtr->enablePTD + 1;
+		if(snap.meHintEnableWasSet){ *flags |= kExternalMeHintsFlag; }else{ *flags &= ~kExternalMeHintsFlag; }
+		memcpy((unsigned char*)snap.initPtr + kMeHintCountsOffset, snap.meHintCounts, kMeHintCountsBytes);
 	}
 }
 
@@ -2131,7 +2282,7 @@ NVENCSTATUS Guarded(const char* tag, void* encoder, NV_ENC_INITIALIZE_PARAMS* p,
 		// still leaves that session's encoder configuration until a restart.
 		if(cfg.enabled){ NvencTap::Get().NotePolicyApplied(); }
 		if(!quiet){
-			SetSessionCodec(encoder, effectiveCodec);
+			SetSessionCodec(encoder, effectiveCodec, snap.valid ? CodecOfGuid(snap.codecGuid) : effectiveCodec);
 			PublishSuccess(encoder, cfg, p, initializing);
 		}
 	}else{
@@ -2176,6 +2327,17 @@ NVENCSTATUS NVENCAPI NvencTapShims::InitializeEncoder(void* encoder, NV_ENC_INIT
 		const NVENCSTATUS status = origInitializeEncoder(encoder, params);
 		if(status != NV_ENC_SUCCESS && !quiet){ PublishFailure(encoder, NvencTap::Get().GetConfig(), status, "nvEncInitializeEncoder rejected null parameters (NVENC status " + std::to_string((unsigned)status) + ")", true); }
 		return status;
+	}
+	// the 11.1 flags word cannot be forwarded unchanged when its upper bits are set (see InitFlagsHazard)
+	if(Upgraded(encoder) && Is111(params->version)){
+		const std::string hazard = InitFlagsHazard(params);
+		if(!hazard.empty()){
+			if(!quiet){
+				PublishFailure(encoder, NvencTap::Get().GetConfig(), NV_ENC_ERR_UNSUPPORTED_PARAM, hazard, true);
+				std::lock_guard<std::mutex> g(statsLock); stats.initCalls++; stats.initFailed++;
+			}
+			return NV_ENC_ERR_UNSUPPORTED_PARAM;
+		}
 	}
 	// re-tag first so the caps probe below and Guarded see the session's version
 	Retag rt(encoder); if(Upgraded(encoder)){ RetagInitParams(rt, params); }
@@ -2240,6 +2402,16 @@ NVENCSTATUS NVENCAPI NvencTapShims::ReconfigureEncoder(void* encoder, NV_ENC_REC
 				&& (armSeconds < 0.0 || armSeconds >= splitHandshakeGraceSeconds)){
 				ArmSplitHandshakeWindow(SplitArmResume, idleSeconds, true);
 			}
+		}
+	}
+	if(Upgraded(encoder) && Is111(params->reInitEncodeParams.version)){
+		const std::string hazard = InitFlagsHazard(&params->reInitEncodeParams);
+		if(!hazard.empty()){
+			if(!quiet){
+				PublishFailure(encoder, cfg, NV_ENC_ERR_UNSUPPORTED_PARAM, hazard);
+				std::lock_guard<std::mutex> g(statsLock); stats.reconfCalls++; stats.reconfFailed++;
+			}
+			return NV_ENC_ERR_UNSUPPORTED_PARAM;
 		}
 	}
 	Retag rt(encoder); if(Upgraded(encoder)){ rt.add(&params->version, 1, true); RetagInitParams(rt, &params->reInitEncodeParams); }
@@ -2324,8 +2496,11 @@ NVENCSTATUS NVENCAPI NvencTapShims::EncodePicture(void* encoder, NV_ENC_PIC_PARA
 		if(params && Upgraded(encoder) && Is111(params->version)){
 			// explicit 11.1 -> 12.1 field copy (see CopyPicParams111To121)
 			alignas(16) unsigned char scratch[kScratch] = {};
-			status = origEncodePicture(encoder, CopyPicParams111To121(params, (NV_ENC_PIC_PARAMS*)scratch));
-		}else{ status = origEncodePicture(encoder, params); }
+			status = origEncodePicture(encoder, CopyPicParams111To121(encoder, params, (NV_ENC_PIC_PARAMS*)scratch));
+		}else{
+			MeHintScrub scrub(encoder, params);
+			status = origEncodePicture(encoder, params);
+		}
 		if(auth == Auth::Live && status == NV_ENC_SUCCESS && params && params->inputBuffer){ PublishPictureResult(encoder, status, {}, false); }
 		return status;
 	}
@@ -2418,13 +2593,14 @@ NVENCSTATUS NVENCAPI NvencTapShims::EncodePicture(void* encoder, NV_ENC_PIC_PARA
 				((params->inputWidth + 63) / 64) * ((params->inputHeight + 63) / 64));
 		}
 	}
+	MeHintScrub meScrub(encoder, params); // no-op unless an AV1-override session got a 12.x/13.x struct directly
 	if(params && Upgraded(encoder) && Is111(params->version)){
 		// NV_ENC_PIC_PARAMS grew 11.1 -> 12.1: call with an explicitly
 		// copied 12.1 struct (see CopyPicParams111To121) so the driver
 		// never reads past vrlink's struct and every moved field lands in
 		// its 12.1 slot
 		alignas(16) unsigned char scratch[kScratch] = {};
-		NV_ENC_PIC_PARAMS* sp = CopyPicParams111To121(params, (NV_ENC_PIC_PARAMS*)scratch);
+		NV_ENC_PIC_PARAMS* sp = CopyPicParams111To121(encoder, params, (NV_ENC_PIC_PARAMS*)scratch);
 		if(qmap){ sp->qpDeltaMap = (int8_t*)qmap; sp->qpDeltaMapSize = qsize; std::lock_guard<std::mutex> g(statsLock); stats.qpMapFrames++; }
 		else if(mapOv.set){ sp->qpDeltaMap = (int8_t*)mapOv.p; sp->qpDeltaMapSize = mapOv.n; }
 		st = origEncodePicture(encoder, sp);
@@ -2732,7 +2908,8 @@ NVENCSTATUS NVENCAPI NvencTapShims::DestroyEncoder(void* encoder){
 #ifdef VENDOR_GALAXYXR
 	{ std::lock_guard<std::mutex> guard(upgradedLock); sessionRecords.erase(encoder); }
 #endif
-	{ std::lock_guard<std::mutex> guard(upgradedLock); upgradedSessions.erase(encoder); sessionCodecs.erase(encoder); sessionApiVersion.erase(encoder); }
+	{ std::lock_guard<std::mutex> guard(upgradedLock); upgradedSessions.erase(encoder); sessionCodecs.erase(encoder); sessionCallerCodecs.erase(encoder); sessionApiVersion.erase(encoder); }
+	ForgetPicAdaptReports(encoder);
 	{ std::lock_guard<std::mutex> guard(capsLock); capCache.erase(encoder); }
 	{ std::lock_guard<std::mutex> guard(presetCacheLock); presetCache.erase(encoder); }
 	// a destroyed handle must not leave a stale encode stamp behind: a later

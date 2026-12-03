@@ -151,7 +151,10 @@ then `cmake --build ../builds/GalaxyXR-Driver/build/cmake`; staging lives under
 - Native logic: matching `tools/Test-*.ps1` wrappers compile standalone tests in
   `GalaxyXRDriver/tests/`. Inspect input sources/defines first; wrappers configure
   the compiler and external outputs. Journal tests deliberately omit live writes.
-  The NVENC (`Test-NvencToggle`, `Test-NvencPostPackOrder`), Game Link layout
+  The NVENC (`Test-NvencToggle`, `Test-NvencPostPackOrder`, `Test-NvencAbi`: the
+  last compiles the vendored real 11.1 and 12.1 headers in
+  `GalaxyXRDriver/tests/nvenc-abi/` and checks the 11.1 -> 12.1 layout and the
+  `NvencPicParamsAbi.h` translation table), Game Link layout
   (`Test-GameLinkLayoutPolicy`), controller master disable
   (`Test-ControllerMasterPolicy`) and controller-pose (`Test-ControllerPoseEpoch`,
   `Test-ControllerPoseVelocity`, `Test-ControllerPoseDispatch`) runners are now

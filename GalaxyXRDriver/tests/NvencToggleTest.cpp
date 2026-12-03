@@ -29,8 +29,18 @@ std::string largestBufferLog;
 // so its raw-vs-applied fields can be asserted.
 std::atomic<int> closedEpochLogs{0};
 std::string closedEpochLog;
+// 2026-12: ABI adapter notes and the init feature-bit line, captured verbatim
+std::vector<std::string> capturedAdapterLogs;
 void DriverLog(const char* format, ...) {
 	++logCalls;
+	if(std::strstr(format, "ABI adapter") || std::strstr(format, "requested features") || std::strstr(format, "AV1 codec override dropped")){
+		char message[1024];
+		va_list args; va_start(args, format);
+		std::vsnprintf(message, sizeof(message), format, args);
+		va_end(args);
+		std::lock_guard<std::mutex> guard(capturedLogLock);
+		capturedAdapterLogs.push_back(message);
+	}
 	if(std::strstr(format, "new largest encoded")){
 		char message[1024];
 		va_list args; va_start(args, format);
@@ -64,6 +74,7 @@ uint32_t seenInitVersion = 0;
 uint32_t seenConfigVersion = 0;
 uint32_t seenRcVersion = 0;
 uint32_t seenInitFlags = 0;
+unsigned char seenMeHintCounts[32] = {};
 uint32_t seenTuning = 0;
 uint32_t seenLevel = 0;
 uint32_t seenBitrate = 0;
@@ -79,6 +90,7 @@ const int8_t* seenEncodeMap = nullptr;
 uint32_t seenEncodeMapSize = 0;
 int8_t seenEncodeMapBytes[32] = {};
 uint32_t seenPictureVersion = 0, seenLockVersion = 0;
+alignas(16) unsigned char seenPictureBytes[4096] = {}; // what the driver received, up to the 12.1 size
 int destroyCalls = 0;
 int capsCalls = 0;
 bool failNextInit = false;
@@ -1576,6 +1588,7 @@ NVENCSTATUS NVENCAPI CaptureInit(void*, NV_ENC_INITIALIZE_PARAMS* params){
 	}
 	seenInitVersion = params->version;
 	seenInitFlags = *((uint32_t*)&params->enablePTD + 1);
+	std::memcpy(seenMeHintCounts, reinterpret_cast<const unsigned char*>(params) + 104, sizeof(seenMeHintCounts)); // maxMEHintCountsPerBlock[0..1]
 	seenTuning = (uint32_t)params->tuningInfo;
 	// 2026-10-13 codec override capture: GUID/profile always, codec fields
 	// per the GUID the encoder actually receives. 2026-10-16: the
@@ -1638,6 +1651,7 @@ NVENCSTATUS NVENCAPI CaptureRegister(void*, NV_ENC_REGISTER_RESOURCE* p){ ++ordi
 NVENCSTATUS NVENCAPI CaptureMap(void*, NV_ENC_MAP_INPUT_RESOURCE* p){ ++ordinaryCalls; seenOrdinary = p; return NV_ENC_ERR_GENERIC; }
 NVENCSTATUS NVENCAPI CaptureEncode(void*, NV_ENC_PIC_PARAMS* p){
 	++ordinaryCalls; seenOrdinary = p; seenPictureVersion = p ? p->version : 0;
+	if(p){ std::memcpy(seenPictureBytes, p, NvencPicAbi::kSize12 < sizeof(NV_ENC_PIC_PARAMS) ? NvencPicAbi::kSize12 : sizeof(NV_ENC_PIC_PARAMS)); }
 	// the delivered map lives at the 11.1 offsets when the call struct is
 	// 11.1-versioned (direct-path sessions), member offsets otherwise
 	if(p && Is111(p->version)){
@@ -1654,6 +1668,307 @@ NVENCSTATUS NVENCAPI CaptureEncode(void*, NV_ENC_PIC_PARAMS* p){
 	return encodeDriverStatus;
 }
 NVENCSTATUS NVENCAPI CaptureLock(void*, NV_ENC_LOCK_BITSTREAM* p){ ++ordinaryCalls; seenOrdinary = p; seenLockVersion = p ? p->version : 0; if(p){ p->bitstreamSizeInBytes = 2000000; } return NV_ENC_SUCCESS; }
+
+// NV_ENC_PIC_PARAMS 11.1 -> 12.1 adapter through the real EncodePicture shim.
+// The offsets below are the measured 11.1 / 12.1 header offsets; the ABI test
+// (tools/Test-NvencAbi.ps1) proves them against the real headers.
+void CheckPicParamsAbiAdapter(){
+	auto put = [](unsigned char* b, size_t off, const void* v, size_t n){ std::memcpy(b + off, v, n); };
+	auto get64 = [](const unsigned char* b, size_t off){ uint64_t v; std::memcpy(&v, b + off, 8); return v; };
+	auto get32 = [](const unsigned char* b, size_t off){ uint32_t v; std::memcpy(&v, b + off, 4); return v; };
+	auto get16 = [](const unsigned char* b, size_t off){ uint16_t v; std::memcpy(&v, b + off, 2); return v; };
+	auto tap = [](int codec, int split){ NvencTapConfig c; c.enabled = true; c.codec = codec; c.splitMode = split; NvencTap::Get().SetConfig(c); };
+	auto adapterLogs = []{ std::lock_guard<std::mutex> g(capturedLogLock); size_t n = 0; for(const auto& s : capturedAdapterLogs){ if(s.find("ABI adapter") != std::string::npos){ n++; } } return n; };
+	const uint64_t kInputBuffer = 9, kOutputBitstream = 10;
+	auto makeFrame = [&](unsigned char* raw, const int8_t* map){
+		std::memset(raw, 0, 4096);
+		const uint32_t version = Tag111(4, true), w = 64;
+		put(raw, 0, &version, 4); put(raw, 4, &w, 4); put(raw, 8, &w, 4);
+		put(raw, 40, &kInputBuffer, 8); put(raw, 48, &kOutputBitstream, 8);
+		// vrlink 2.19.6 per-frame ME hint fields (issue #42), 11.1 offsets
+		raw[1616] = 0x01;                                   // meHintCountsPerBlock[0].numCandsPerBlk16x16 = 1
+		const uint64_t hints = 0x1234; put(raw, 1648, &hints, 8); // meExternalHints
+		const uint16_t dist = 1; put(raw, 1712, &dist, 2);  // meHintRefPicDist[0]
+		const uint64_t m = (uint64_t)(uintptr_t)map; put(raw, 1696, &m, 8); // qpDeltaMap
+		const uint32_t size = map ? 4u : 0u; put(raw, 1704, &size, 4);       // qpDeltaMapSize
+	};
+
+	// ---- issue #42: upgraded HEVC session, hints reach the 12.1 slots ----
+	tap(0, 1);
+	void* enc = OpenSession();
+	Check(Upgraded(enc), "pic adapter: HEVC session upgraded");
+	SetSessionCodec(enc, NvencPicAbi::kCodecHevc, NvencPicAbi::kCodecHevc);
+	int8_t map[4] = { 1, 2, 3, 4 };
+	alignas(16) unsigned char raw[4096];
+	makeFrame(raw, map);
+	unsigned char saved[4096]; std::memcpy(saved, raw, sizeof(raw));
+	const size_t logsBefore = adapterLogs();
+	NvencTapShims::EncodePicture(enc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(seenPictureVersion == Tag121(6, true), "pic adapter: driver sees the 12.1 version");
+	Check(seenPictureBytes[1632] == 0x01 && get32(seenPictureBytes, 1632) == 1u, "pic adapter #42: meHintCountsPerBlock[0] 1616 -> 1632");
+	Check(get64(seenPictureBytes, 1664) == 0x1234, "pic adapter #42: meExternalHints 1648 -> 1664");
+	Check(get16(seenPictureBytes, 1728) == 1, "pic adapter #42: meHintRefPicDist[0] 1712 -> 1728");
+	Check(get64(seenPictureBytes, 1712) == (uint64_t)(uintptr_t)map && get32(seenPictureBytes, 1720) == 4u, "pic adapter: qpDeltaMap still lands at 1712/1720");
+	Check(get64(seenPictureBytes, 40) == kInputBuffer && get64(seenPictureBytes, 48) == kOutputBitstream && get32(seenPictureBytes, 4) == 64u, "pic adapter: head fields copied");
+	Check(seenPictureBytes[1616] == 0 && get64(seenPictureBytes, 1648) == 0 && get64(seenPictureBytes, 1696) == 0, "pic adapter: the 11.1 slots are not left behind as stale bytes");
+	Check(std::memcmp(raw, saved, sizeof(raw)) == 0, "pic adapter: caller picture bytes unchanged");
+	Check(adapterLogs() == logsBefore, "pic adapter: a clean frame reports nothing");
+
+	// ---- bytes the 12.1 session cannot receive are reported once per session, never silent ----
+	makeFrame(raw, map);
+	raw[1656 + 3] = 0x7F;                       // 11.1 reserved1
+	raw[80 + 72 + 10] = 0x55;                   // HEVC pic params reserved2 (11.1)
+	const size_t before = adapterLogs();
+	NvencTapShims::EncodePicture(enc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(adapterLogs() == before + 2, "pic adapter: one note per untranslatable region on first sight");
+	Check(seenPictureBytes[1672 + 3] == 0 && seenPictureBytes[80 + 72 + 10] == 0 && seenPictureBytes[1659] == 0, "pic adapter: untranslatable bytes are delivered as zero");
+	Check(get64(seenPictureBytes, 1664) == 0x1234, "pic adapter: translatable fields still delivered next to the dropped bytes");
+	NvencTapShims::EncodePicture(enc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(adapterLogs() == before + 2, "pic adapter: the same regions are not reported again for the session");
+	{
+		std::lock_guard<std::mutex> g(capturedLogLock);
+		bool named = false, offset = false, cause = false;
+		for(const auto& s : capturedAdapterLogs){
+			if(s.find("reserved1") != std::string::npos){ named = true; offset = s.find("1656") != std::string::npos; cause = s.find("NVENC Tap") != std::string::npos; }
+		}
+		Check(named && offset && cause, "pic adapter: note names the field, its 11.1 offset and the NVENC Tap");
+	}
+	// a different session reports again
+	void* enc2 = OpenSession();
+	SetSessionCodec(enc2, NvencPicAbi::kCodecHevc, NvencPicAbi::kCodecHevc);
+	const size_t before2 = adapterLogs();
+	NvencTapShims::EncodePicture(enc2, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(adapterLogs() == before2 + 2, "pic adapter: a new session reports its own regions");
+
+	// ---- codec-override session (HEVC caller on an AV1 session): the union has no mapping ----
+	void* av1Enc = OpenSession();
+	SetSessionCodec(av1Enc, NvencPicAbi::kCodecAv1, NvencPicAbi::kCodecHevc);
+	makeFrame(raw, map);
+	raw[80 + 8] = 0x33;                         // HEVC temporalId
+	const size_t before3 = adapterLogs();
+	NvencTapShims::EncodePicture(av1Enc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	// union + the three ME hint fields (16x16 hints have no AV1 form)
+	Check(adapterLogs() == before3 + 4 && seenPictureBytes[80 + 8] == 0, "pic adapter: HEVC union and ME hints on an AV1 session are reported and delivered as zero");
+	Check(get64(seenPictureBytes, 1664) == 0 && seenPictureBytes[1632] == 0 && get16(seenPictureBytes, 1728) == 0, "pic adapter: AV1 session gets no ME hints");
+
+	// ---- version gate: the translation is only for an upgraded session with an 11.1-versioned struct ----
+	tap(0, 0); // split 0: sessions stay stock 11.1
+	void* stockEnc = OpenSession();
+	Check(!Upgraded(stockEnc), "pic gate: split 0 leaves the session 11.1");
+	makeFrame(raw, map);
+	const size_t beforeGate = adapterLogs();
+	NvencTapShims::EncodePicture(stockEnc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(seenOrdinary == reinterpret_cast<void*>(raw) && seenPictureVersion == Tag111(4, true), "pic gate: stock 11.1 session receives the caller struct itself, untranslated");
+	Check(get64(seenPictureBytes, 1648) == 0x1234 && get64(seenPictureBytes, 1696) == (uint64_t)(uintptr_t)map, "pic gate: stock 11.1 session keeps the 11.1 layout");
+	Check(adapterLogs() == beforeGate, "pic gate: nothing to adapt, nothing reported");
+
+	tap(0, 1);
+	void* upgradedEnc = OpenSession();
+	Check(Upgraded(upgradedEnc), "pic gate: split 1 upgrades the session");
+	SetSessionCodec(upgradedEnc, NvencPicAbi::kCodecHevc, NvencPicAbi::kCodecHevc);
+	{
+		NV_ENC_PIC_PARAMS modern = {};
+		modern.version = Tag121(6, true); modern.inputBuffer = reinterpret_cast<void*>(9); modern.outputBitstream = reinterpret_cast<void*>(10);
+		modern.qpDeltaMap = map; modern.qpDeltaMapSize = 4;
+		NvencTapShims::EncodePicture(upgradedEnc, &modern);
+		Check(seenOrdinary == &modern && seenPictureVersion == Tag121(6, true), "pic gate: a 12.1-versioned struct on an upgraded session is passed through, not re-translated");
+	}
+	// a session the caller opened itself at 12.1 / 13.1 is never upgraded or translated
+	for(const uint32_t api : { kApi121, 13u | (1u << 24) }){
+		openApis.clear(); openVersions.clear();
+		NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = {}; open.apiVersion = api; open.version = Tag121(1, false);
+		void* modernEnc = nullptr;
+		Check(NvencTapShims::OpenEncodeSessionEx(&open, &modernEnc) == NV_ENC_SUCCESS, "pic gate: caller-opened modern session");
+		Check(openApis == std::vector<uint32_t>{ api } && !Upgraded(modernEnc), "pic gate: a modern-API open is forwarded unchanged and not marked upgraded");
+		NV_ENC_PIC_PARAMS modern = {};
+		modern.version = (api & 0xFFFFu) | (6u << 16) | (0x7u << 28) | (1u << 31) | (api & 0x0F000000u);
+		modern.inputBuffer = reinterpret_cast<void*>(9); modern.outputBitstream = reinterpret_cast<void*>(10);
+		modern.qpDeltaMap = map; modern.qpDeltaMapSize = 4;
+		NvencTapShims::EncodePicture(modernEnc, &modern);
+		Check(seenOrdinary == &modern && seenPictureVersion == modern.version && seenEncodeMap == map && seenEncodeMapSize == 4u,
+			"pic gate: a modern-API session receives the caller struct itself");
+		NvencTapShims::DestroyEncoder(modernEnc);
+	}
+
+	// ---- init flags: 11.1 bits that 12.1 reads as other features are refused, not forwarded ----
+	tap(0, 1);
+	void* initEnc = OpenSession();
+	NV_ENC_CONFIG cfg = {}; cfg.version = Tag111(7, true); cfg.rcParams.version = Tag111(1);
+	cfg.rcParams.averageBitRate = 42000000; cfg.gopLength = 60; cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+	NV_ENC_INITIALIZE_PARAMS init = {}; init.version = Tag111(5, true);
+	init.encodeGUID = NV_ENC_CODEC_HEVC_GUID; init.encodeConfig = &cfg; init.frameRateNum = 90; init.frameRateDen = 1;
+	uint32_t* flags = reinterpret_cast<uint32_t*>(&init.enablePTD) + 1;
+	*flags |= (1u << 5); // 11.1 enableOutputInVidmem = 12.1 splitEncodeMode bit 0
+	const auto savedInit = init;
+	const int driverBefore = initDriverCalls;
+	Check(NvencTapShims::InitializeEncoder(initEnc, &init) == NV_ENC_ERR_UNSUPPORTED_PARAM && initDriverCalls == driverBefore, "init flags: 11.1 bit 5 refused, driver not called");
+	Check(std::memcmp(&init, &savedInit, sizeof(init)) == 0, "init flags: refused request leaves the caller struct untouched");
+	{
+		const auto state = NvencTap::Get().GetRuntimeState();
+		Check(state.initError.find("NVENC Tap") != std::string::npos && state.lastInitStatus == (uint32_t)NV_ENC_ERR_UNSUPPORTED_PARAM, "init flags: failure names the NVENC Tap with the NVENC status");
+	}
+	NV_ENC_RECONFIGURE_PARAMS reconf = {}; reconf.version = Tag111(1, true); reconf.reInitEncodeParams = init;
+	Check(NvencTapShims::ReconfigureEncoder(initEnc, &reconf) == NV_ENC_ERR_UNSUPPORTED_PARAM, "init flags: reconfigure with 11.1 bit 5 refused too");
+	*flags &= ~(1u << 5);
+	init.enableExternalMEHints = 1;                                  // vrlink 2.19.6
+	init.maxMEHintCountsPerBlock[0].numCandsPerBlk16x16 = 1;
+	{ std::lock_guard<std::mutex> g(capturedLogLock); capturedAdapterLogs.clear(); }
+	{ NvencTapConfig verbose; verbose.enabled = true; verbose.codec = 0; verbose.splitMode = 1; verbose.verbose = true; NvencTap::Get().SetConfig(verbose); } // the init log is rate limited; verbose lifts it
+	Check(NvencTapShims::InitializeEncoder(initEnc, &init) == NV_ENC_SUCCESS, "init flags: ME-hint request forwarded");
+	Check((seenInitFlags & (1u << 2)) != 0, "init flags: enableExternalMEHints (bit 2) reaches the driver");
+	{
+		std::lock_guard<std::mutex> g(capturedLogLock);
+		bool feature = false;
+		for(const auto& s : capturedAdapterLogs){
+			if(s.find("requested features") != std::string::npos && s.find("externalMEHints=1") != std::string::npos
+				&& s.find("L0(16x16/16x8/8x16/8x8)=1/0/0/0") != std::string::npos){ feature = true; }
+		}
+		Check(feature, "init log: enableExternalMEHints and maxMEHintCountsPerBlock[0] are logged");
+	}
+	for(void* e : { enc, enc2, av1Enc, stockEnc, upgradedEnc, initEnc }){ NvencTapShims::DestroyEncoder(e); }
+	ConfigureCodec(true, 0);
+}
+
+// The NVENC Tap's AV1 codec override: vrlink's 16x16-block external ME hints
+// have no AV1 form, so they are cleared at init/reconfigure and not forwarded
+// per picture, logged once per session. HEVC and H.264 (incl. HEVC -> H.264).
+void CheckAv1MeHintDrop(){
+	auto get64 = [](const unsigned char* b, size_t off){ uint64_t v; std::memcpy(&v, b + off, 8); return v; };
+	auto get16 = [](const unsigned char* b, size_t off){ uint16_t v; std::memcpy(&v, b + off, 2); return v; };
+	auto dropLogs = []{ std::lock_guard<std::mutex> g(capturedLogLock); size_t n = 0; for(const auto& s : capturedAdapterLogs){ if(s.find("AV1 codec override dropped") != std::string::npos){ n++; } } return n; };
+	auto adapterLogs = []{ std::lock_guard<std::mutex> g(capturedLogLock); size_t n = 0; for(const auto& s : capturedAdapterLogs){ if(s.find("ABI adapter") != std::string::npos){ n++; } } return n; };
+	auto codecConfig = [](int codec, int split, bool verbose){
+		NvencTapConfig c; c.enabled = true; c.codec = codec; c.splitMode = split; c.verbose = verbose; NvencTap::Get().SetConfig(c);
+		driverConfig.streamFrame.nvencTap = true; driverConfig.streamFrame.nvencCodec = codec;
+	};
+	struct Request {
+		NV_ENC_CONFIG cfg{}; NV_ENC_INITIALIZE_PARAMS init{};
+		Request(){
+			cfg.version = Tag111(7, true); cfg.rcParams.version = Tag111(1);
+			cfg.rcParams.averageBitRate = 42000000; cfg.gopLength = 60; cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+			cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_HEVC_61;
+			cfg.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+			init.version = Tag111(5, true); init.encodeGUID = NV_ENC_CODEC_HEVC_GUID; init.encodeConfig = &cfg;
+			init.frameRateNum = 90; init.frameRateDen = 1;
+			init.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT; init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+			init.enableExternalMEHints = 1;                                  // vrlink 2.19.6
+			init.maxMEHintCountsPerBlock[0].numCandsPerBlk16x16 = 1;
+		}
+	};
+	auto frame = [](unsigned char* raw){
+		std::memset(raw, 0, 4096);
+		const uint32_t version = Tag111(4, true), w = 64; const uint64_t in = 9, out = 10, hints = 0x1234; const uint16_t dist = 1;
+		std::memcpy(raw, &version, 4); std::memcpy(raw + 4, &w, 4); std::memcpy(raw + 8, &w, 4);
+		std::memcpy(raw + 40, &in, 8); std::memcpy(raw + 48, &out, 8);
+		raw[1616] = 1; std::memcpy(raw + 1648, &hints, 8); std::memcpy(raw + 1712, &dist, 2); // 11.1 ME hint fields
+	};
+	alignas(16) unsigned char raw[4096];
+	const unsigned char zeroCounts[32] = {};
+
+	// ---- AV1 swap: NVENC sees hints off at init and reconfigure, the caller's struct is restored ----
+	codecConfig(2, 0, true);
+	CreateFunctionList();
+	void* av1 = OpenSession();
+	Check(Upgraded(av1), "me hints: AV1 session upgraded");
+	{ std::lock_guard<std::mutex> g(capturedLogLock); capturedAdapterLogs.clear(); }
+	Request av1Req; const auto savedCfg = av1Req.cfg; const auto savedInit = av1Req.init;
+	Check(NvencTapShims::InitializeEncoder(av1, &av1Req.init) == NV_ENC_SUCCESS, "me hints: AV1 init delegated");
+	Check(std::memcmp(&seenCodecGuid, &NV_ENC_CODEC_AV1_GUID, sizeof(GUID)) == 0, "me hints: encoder got the AV1 swap");
+	Check((seenInitFlags & (1u << 2)) == 0 && std::memcmp(seenMeHintCounts, zeroCounts, 32) == 0, "me hints: AV1 init reaches NVENC with enableExternalMEHints off and zero counts");
+	Check(std::memcmp(&av1Req.init, &savedInit, sizeof(savedInit)) == 0 && std::memcmp(&av1Req.cfg, &savedCfg, sizeof(savedCfg)) == 0, "me hints: caller init struct restored byte for byte after init");
+	Check(av1Req.init.enableExternalMEHints == 1 && av1Req.init.maxMEHintCountsPerBlock[0].numCandsPerBlk16x16 == 1, "me hints: caller still sees its own hint request");
+	Check(dropLogs() == 1, "me hints: one explicit log for the dropped request");
+	{
+		std::lock_guard<std::mutex> g(capturedLogLock);
+		bool clear = false;
+		for(const auto& s : capturedAdapterLogs){
+			if(s.find("AV1 codec override dropped") != std::string::npos && s.find("NVENC Tap") != std::string::npos && s.find("no AV1 form") != std::string::npos
+				&& s.find("enableExternalMEHints=1") != std::string::npos && s.find("L0 16x16/16x8/8x16/8x8=1/0/0/0") != std::string::npos){ clear = true; }
+		}
+		Check(clear, "me hints: log names the cause and the requested counts");
+	}
+	NV_ENC_RECONFIGURE_PARAMS reconf = {}; reconf.version = Tag111(1, true); reconf.reInitEncodeParams = av1Req.init;
+	const auto savedReconf = reconf;
+	seenInitFlags = 0xFFFFFFFFu; std::memset(seenMeHintCounts, 0xFF, sizeof(seenMeHintCounts));
+	const NVENCSTATUS savedReconfStatus = reconfigureDriverStatus; reconfigureDriverStatus = NV_ENC_SUCCESS; // let the fake driver look at the re-init params
+	NvencTapShims::ReconfigureEncoder(av1, &reconf);
+	reconfigureDriverStatus = savedReconfStatus;
+	Check((seenInitFlags & (1u << 2)) == 0 && std::memcmp(seenMeHintCounts, zeroCounts, 32) == 0, "me hints: AV1 reconfigure reaches NVENC with hints off");
+	Check(std::memcmp(&reconf, &savedReconf, sizeof(reconf)) == 0, "me hints: caller reconfigure struct restored");
+	Check(dropLogs() == 1, "me hints: reconfigure does not log the same session again");
+	// per picture on the same session (caller codec HEVC, session codec AV1)
+	frame(raw);
+	unsigned char savedFrame[4096]; std::memcpy(savedFrame, raw, sizeof(raw));
+	NvencTapShims::EncodePicture(av1, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(seenPictureBytes[1632] == 0 && get64(seenPictureBytes, 1664) == 0 && get16(seenPictureBytes, 1728) == 0, "me hints: AV1 session receives zero hint fields per picture");
+	Check(std::memcmp(raw, savedFrame, sizeof(raw)) == 0, "me hints: caller picture bytes restored after encode");
+	Check(get64(seenPictureBytes, 40) == 9 && seenPictureVersion == Tag121(6, true), "me hints: the rest of the picture is still delivered");
+
+	// ---- HEVC session: hints forwarded untouched ----
+	codecConfig(0, 1, true);
+	void* hevc = OpenSession();
+	Request hevcReq; const auto savedHevc = hevcReq.init;
+	Check(NvencTapShims::InitializeEncoder(hevc, &hevcReq.init) == NV_ENC_SUCCESS, "me hints: HEVC init delegated");
+	Check((seenInitFlags & (1u << 2)) != 0 && seenMeHintCounts[0] == 1, "me hints: HEVC session forwards enableExternalMEHints and the counts");
+	Check(std::memcmp(&hevcReq.init, &savedHevc, sizeof(savedHevc)) == 0, "me hints: HEVC caller init unchanged");
+	const size_t dropsBefore = dropLogs(), adapterBefore = adapterLogs();
+	frame(raw);
+	NvencTapShims::EncodePicture(hevc, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(seenPictureBytes[1632] == 1 && get64(seenPictureBytes, 1664) == 0x1234 && get16(seenPictureBytes, 1728) == 1, "me hints: HEVC session receives the hints per picture");
+	Check(dropLogs() == dropsBefore && adapterLogs() == adapterBefore, "me hints: HEVC session logs nothing about hints");
+
+	// ---- HEVC -> H.264 swap: hints forwarded untouched ----
+	codecConfig(1, 1, true);
+	void* h264 = OpenSession();
+	Request h264Req;
+	h264Req.init.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12; h264Req.cfg.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_8; // H.264 High is 8-bit only
+	const auto savedH264 = h264Req.init;
+	Check(NvencTapShims::InitializeEncoder(h264, &h264Req.init) == NV_ENC_SUCCESS, "me hints: H264 swap init delegated");
+	Check(std::memcmp(&seenCodecGuid, &NV_ENC_CODEC_H264_GUID, sizeof(GUID)) == 0, "me hints: encoder got the H264 swap");
+	Check((seenInitFlags & (1u << 2)) != 0 && seenMeHintCounts[0] == 1, "me hints: H264 swap forwards enableExternalMEHints and the counts");
+	Check(std::memcmp(&h264Req.init, &savedH264, sizeof(savedH264)) == 0, "me hints: H264 caller init unchanged");
+	frame(raw);
+	NvencTapShims::EncodePicture(h264, reinterpret_cast<NV_ENC_PIC_PARAMS*>(raw));
+	Check(seenPictureBytes[1632] == 1 && get64(seenPictureBytes, 1664) == 0x1234 && get16(seenPictureBytes, 1728) == 1, "me hints: H264 swap receives the hints per picture");
+	Check(dropLogs() == dropsBefore, "me hints: H264 swap logs no hint drop");
+
+	// ---- AV1 swap on a session whose caller struct is passed through (opened by the caller at 12.1 / 13.1) ----
+	codecConfig(2, 0, false);
+	{
+		openApis.clear(); openVersions.clear();
+		NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = {}; open.apiVersion = kApi121; open.version = Tag121(1, false);
+		void* direct = nullptr;
+		Check(NvencTapShims::OpenEncodeSessionEx(&open, &direct) == NV_ENC_SUCCESS && !Upgraded(direct), "me hints: caller-opened 12.1 session is not upgraded");
+		SetSessionCodec(direct, 2, 0); // AV1 session, HEVC caller (what an accepted AV1 swap records)
+		alignas(16) unsigned char modern[4096] = {};
+		const uint32_t version = Tag121(6, true); const uint64_t in = 9, hints = 0x5678; const uint16_t dist = 1;
+		std::memcpy(modern, &version, 4); std::memcpy(modern + 40, &in, 8);
+		modern[1632] = 1; std::memcpy(modern + 1664, &hints, 8); std::memcpy(modern + 1728, &dist, 2); // 12.1 slots
+		unsigned char savedModern[4096]; std::memcpy(savedModern, modern, sizeof(modern));
+		const size_t before = adapterLogs();
+		NvencTapShims::EncodePicture(direct, reinterpret_cast<NV_ENC_PIC_PARAMS*>(modern));
+		Check(seenOrdinary == reinterpret_cast<void*>(modern), "me hints: pass-through session still receives the caller struct itself");
+		Check(seenPictureBytes[1632] == 0 && get64(seenPictureBytes, 1664) == 0 && get16(seenPictureBytes, 1728) == 0, "me hints: pass-through AV1 session sees zero hint fields for the call");
+		Check(std::memcmp(modern, savedModern, sizeof(modern)) == 0, "me hints: pass-through caller struct restored after the call");
+		Check(adapterLogs() == before + 1, "me hints: pass-through drop is logged once");
+		NvencTapShims::EncodePicture(direct, reinterpret_cast<NV_ENC_PIC_PARAMS*>(modern));
+		Check(adapterLogs() == before + 1, "me hints: pass-through drop is not logged again for the session");
+		// 13.1 struct: vendored member layout
+		NV_ENC_PIC_PARAMS pic13 = {};
+		pic13.version = 13u | (1u << 24) | (6u << 16) | (0x7u << 28) | (1u << 31);
+		pic13.inputBuffer = reinterpret_cast<void*>(9);
+		pic13.meExternalHints = reinterpret_cast<NVENC_EXTERNAL_ME_HINT*>(0x9ABC);
+		pic13.meHintRefPicDist[0] = 1; pic13.meHintCountsPerBlock[0].numCandsPerBlk16x16 = 1;
+		const auto savedPic13 = pic13;
+		NvencTapShims::EncodePicture(direct, &pic13);
+		Check(seenOrdinary == &pic13 && std::memcmp(&pic13, &savedPic13, sizeof(pic13)) == 0, "me hints: 13.1 pass-through struct restored");
+		const size_t o = offsetof(NV_ENC_PIC_PARAMS, meExternalHints);
+		Check(get64(seenPictureBytes, o) == 0, "me hints: 13.1 pass-through AV1 session sees zero hint pointer for the call");
+		NvencTapShims::DestroyEncoder(direct);
+	}
+	for(void* e : { av1, hevc, h264 }){ NvencTapShims::DestroyEncoder(e); }
+	ConfigureCodec(true, 0);
+}
 
 void CheckOutputBufferLog(){
 	Configure(true, 0);
@@ -2571,6 +2886,8 @@ int main(){
 	CheckExplicitSettings();
 	CheckOutputBufferLog();
 	CheckDeltaMapConversion();
+	CheckPicParamsAbiAdapter();
+	CheckAv1MeHintDrop();
 	CheckMapSubmissionLifetime();
 	CheckSessionCodecGating();
 	CheckRecordedBitDepth();
