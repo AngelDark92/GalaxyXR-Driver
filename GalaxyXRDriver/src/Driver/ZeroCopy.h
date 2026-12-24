@@ -4,6 +4,8 @@
 #include <map>
 #include <mutex>
 #include <atomic>
+#include <vector>
+#include "LayerRouting.h"
 
 // ============================================================================
 // ZeroCopyV3 — consumption-point source substitution (design per the recon
@@ -22,8 +24,13 @@
 //   CopySubresourceRegion(staging <- layer) — the recon-verified single
 //   consumption point (bind 0x28/misc 0x2 layer -> bind 0x8/misc 0x0 SRV-only
 //   staging, full copy at (0,0), identical at scene and dashboard sizes).
-//   When our pre-warped shadow for that layer size is FRESH, the copy reads
-//   the shadow instead of the layer. The layer itself keeps the app's
+//   When our pre-warped shadow for THAT SOURCE TEXTURE is FRESH, the copy
+//   reads the shadow instead of the layer. A source texture is identified by
+//   its shared handle (the value SubmitLayer carries; resolved on vrlink's
+//   device with IDXGIResource::GetSharedHandle, so different COM objects
+//   opened on one handle still resolve to one identity). Size is never a
+//   key: a full-view and a foveal layer, or the two eyes, share a size. An
+//   unknown identity is passed through untouched. The layer itself keeps the app's
 //   unprocessed frame, so every failure mode (stale shadow, open failure,
 //   v3 off) degrades to PASSTHROUGH: vrlink encodes the unprocessed frame —
 //   the same benign flash as a sync-timeout skip, never a freeze or a reset.
@@ -66,17 +73,27 @@ public:
 	// our processing device: copies issued by it are never redirected
 	void SetProcessingDevice(ID3D11Device* device);
 
-	// processing side: register one slot of the rotating shadow set for a
-	// layer size (idempotent), and mark a slot as holding this frame's
-	// processed image (called after the producing Flush)
-	void PublishShadow(uint32_t width, uint32_t height, int index, HANDLE sharedHandle);
-	void MarkFresh(uint32_t width, uint32_t height, int index);
+	// processing side: register the shadow image for one source texture
+	// (idempotent; a changed handle drops the vrlink-side open), mark it as
+	// holding this submission's processed image (called after the producing
+	// Flush), and invalidate it when a new frame is submitted for the source
+	// (so a skipped frame can never ship an older processed image).
+	// EvictSource/EvictAll follow DestroySwapTextureSet / DestroyAll.
+	// The table is bounded; the oldest entry is evicted beyond its capacity.
+	void PublishShadow(uint64_t sourceKey, HANDLE sharedHandle);
+	void MarkFresh(uint64_t sourceKey);
+	void Invalidate(uint64_t sourceKey);
+	void EvictSource(uint64_t sourceKey);
+	void EvictAll();
 
-	// detour side: if a fresh shadow exists for this size and the copy is
-	// NOT from our own device, return the shadow as a resource opened on
-	// `device` (lazily, cached); else null. Never throws, never blocks on
-	// anything but the leaf lock.
-	ID3D11Resource* AcquireRedirect(uint32_t width, uint32_t height, ID3D11Device* device);
+	// detour side: if a fresh shadow exists for this source texture and the
+	// copy is NOT from our own device, return the shadow as a resource opened
+	// on `device` (lazily, cached); else null. sourceKey 0 (identity
+	// unresolved) always returns null. Never throws, never blocks on
+	// anything but the leaf lock. The returned pointer carries its OWN
+	// reference (taken under zLock): the caller releases it after the D3D
+	// call that used it, so a concurrent EvictSource cannot free it mid-call.
+	ID3D11Resource* AcquireRedirect(uint64_t sourceKey, ID3D11Device* device);
 
 	// v3b: SRV-bind substitution. field 2026-08-10: at some resolution /
 	// format combinations vrlink SKIPS the staging copy and binds the
@@ -84,8 +101,10 @@ public:
 	// this returns an SRV of the fresh shadow, created and cached on the
 	// caller's device, to swap into the PSSetShaderResources array. same
 	// walls respected: no handles, no NVENC, null on any miss =
-	// passthrough. never substitutes for our own processing device.
-	ID3D11ShaderResourceView* AcquireRedirectSRV(uint32_t width, uint32_t height, ID3D11Device* device);
+	// passthrough. never substitutes for our own processing device. Like
+	// AcquireRedirect, the returned SRV carries a reference the caller releases
+	// once the context has taken its own (after the original bind call).
+	ID3D11ShaderResourceView* AcquireRedirectSRV(uint64_t sourceKey, ID3D11Device* device);
 	// true when this is our own processing device: the detours skip both
 	// substitution AND the passthrough counters for it, so our own
 	// layer-sampling draws neither substitute nor burn the log budget
@@ -107,17 +126,26 @@ private:
 	ZeroCopyV3(const ZeroCopyV3&) = delete;
 	ZeroCopyV3& operator=(const ZeroCopyV3&) = delete;
 
-	static constexpr int slots = 3;
-	struct Entry{
-		HANDLE handle[slots] = {};
-		ID3D11Resource* opened[slots] = {};
-		ID3D11ShaderResourceView* openedSRV[slots] = {};
-		ID3D11Device* openedDevice = nullptr;
-		int freshIndex = -1;
-		double freshTime = 0;
+	// vrlink-device opens of a shadow, per source key. `handle` is the shadow
+	// handle the open came from: a re-registered shadow invalidates it.
+	struct Opened{
+		ID3D11Resource* resource = nullptr;
+		ID3D11ShaderResourceView* srv = nullptr;
+		ID3D11Device* device = nullptr;
+		void* handle = nullptr;
+	};
+	// releases happen OUTSIDE zLock (COM release can run destruction work)
+	struct Released{
+		std::vector<ID3D11ShaderResourceView*> srvs;
+		std::vector<ID3D11Resource*> resources;
+		void Add(Opened &opened);
+		void Run();
 	};
 	std::mutex zLock;
-	std::map<uint64_t, Entry> entries; // key = (w << 32) | h
+	gxr::layers::ShadowTable table;      // freshness + handle bookkeeping
+	std::map<uint64_t, Opened> openedShadows;
+	std::atomic<bool> anyEntries{false}; // lock-free fast path for Invalidate
+	uint32_t registeredLogged = 0;
 	// Atomic pair: bit 0 = configured, bit 1 = active eye work. OFF clears
 	// both together so an in-flight activity update cannot resurrect state.
 	std::atomic<uint8_t> armState{0};
@@ -127,6 +155,7 @@ private:
 	uint32_t redirects = 0;
 	uint32_t stale = 0;
 	uint32_t noEntry = 0;
+	uint32_t unknownIdentity = 0;
 	uint32_t openFail = 0;
 	uint32_t redirectsLogged = 0;
 	uint32_t passLogged = 0;

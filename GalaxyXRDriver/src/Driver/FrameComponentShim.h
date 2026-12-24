@@ -1,6 +1,8 @@
 #pragma once
 #include "openvr_driver.h"
 #include "FrameProcessor.h"
+#include "LayerRouting.h"
+#include <mutex>
 #include <vector>
 
 // Phase 1: pass-through wrappers around a foreign HMD driver's frame-delivery
@@ -53,6 +55,34 @@ private:
 	vr::SharedTextureHandle_t sceneRight = 0;
 	vr::VRTextureBounds_t sceneLeftBounds = {};
 	vr::VRTextureBounds_t sceneRightBounds = {};
+
+	// layer routing for the frame in flight (LayerRouting.h): the full view,
+	// plus the foveal inset when SteamVR 2.19.1+ submits one. a layer that is
+	// neither is forwarded untouched. cleared by ResetFrameLayers (Present)
+	gxr::layers::FrameLayers frameLayers;
+	gxr::layers::ReasonLog layerSkipLog;
+	bool haveFovealLayer = false;
+	FovealInset fovealLayer;
+	// process-at-submit mode: the full view was already processed in its
+	// SubmitLayer; the inset then reuses that frame's settings snapshot
+	bool fullProcessedAtSubmit = false;
+	FrameProcessSettings submitSettings;
+	// projection of the full view layer (m00 m11 m02 m12 per eye), logged next
+	// to the inset's own when it is identified
+	float fullProjection[2][4] = {};
+	double lastFovealLogTime = 0;
+	// an inset was identified this frame / in the frame before: the
+	// process-at-submit path cannot know yet whether this frame's inset
+	// follows, so the last frame's answer tells the processor to keep the
+	// full view's unprocessed source
+	bool fovealThisFrame = false;
+	bool fovealInPreviousFrame = false;
+	void ResetFrameLayers();
+	static gxr::layers::LayerSubmission MakeLayerSubmission(const SubmitLayerPerEye_t (&perEye)[2]);
+	void LogLayerVerdict(const char* verdict, const gxr::layers::Classification &routed, const SubmitLayerPerEye_t (&perEye)[2]);
+	// swap sets (3 handles each) so a destroy of one handle drops all three
+	std::mutex swapSetLock;
+	gxr::layers::SwapSetRegistry swapSets;
 
 	// sync texture from the previous Present, used when processing at submit time
 	vr::SharedTextureHandle_t lastSyncTexture = 0;

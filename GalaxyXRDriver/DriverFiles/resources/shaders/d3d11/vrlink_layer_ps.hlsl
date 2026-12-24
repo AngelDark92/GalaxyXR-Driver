@@ -95,13 +95,19 @@ cbuffer Params : register(b0){
 	// highlight (segCount above stays the lut ROW count for sampling)
 	// fxaaEnable promoted from padH (cbuffer size and every prior offset
 	// unchanged); the USAGE expression below is the capability token
-	float tuneSegCount; float fxaaEnable; float padI; float padJ;
+	// viewOrigin* / viewScale* (promoted from padI, padJ and padL, padM; every
+	// offset unchanged): where THIS layer's texture sits in the eye's full
+	// view, 0,0 / 1,1 for the full-view layer. The foveal inset's texture
+	// spans only that rectangle, so every position-dependent effect below is
+	// evaluated at the full-view uv (vuv) and the source sample is mapped back
+	// into the texture, keeping both layers on one warp, one set of overlays.
+	float tuneSegCount; float fxaaEnable; float viewOriginU; float viewOriginV;
 	// black floor: ramp bar enable, range remap mode (0/1/2), shadow
 	// lift floor in sRGB code units (-1 = lift disabled), knee code
 	float bfRampBar; float bfRangeMode; float bfShadowFloor; float bfKnee;
 	// sboys camera grid: opaque background flag; bfBlackPoint =
 	// adjustable black point in sRGB code units (0 = off)
-	float gridOpaque; float bfBlackPoint; float padL; float padM;
+	float gridOpaque; float bfBlackPoint; float viewScaleU; float viewScaleV;
 	// dense displacement map (camera-measured correction): enable + the
 	// array slice for this eye. brightness = general multiplier on
 	// linear rgb, applied at all times. blackout = force black output.
@@ -114,12 +120,19 @@ cbuffer Params : register(b0){
 	// line level (linear); captureOtherBlack = 1 on the non-calibration
 	// eye while capture mode is on (that eye renders black)
 	float gridDesat; float gridLevel; float captureOtherBlack; float padO;
+	// foveal inset only: the UNPROCESSED full view of this eye (t3) and its
+	// texture region. viewSrcSizeU == 0 = none bound. Where the warp moves a
+	// sample outside the inset's texture, the full view supplies the pixel
+	// instead of the clamp sampler smearing the inset's edge row.
+	float viewSrcMinU; float viewSrcMinV; float viewSrcSizeU; float viewSrcSizeV;
 };
 Texture2D<float4> tex : register(t0);
 Texture2D<float4> lut : register(t1);
 // displacement map, slice 0 left / 1 right, R = du, G = dv (source sample
 // offset in bounds uv), 256x256 texels covering the eye's uv square
 Texture2DArray<float2> dispMap : register(t2);
+// foveal inset only: the eye's unprocessed full-view source (see viewSrc*)
+Texture2D<float4> viewTex : register(t3);
 SamplerState samp : register(s0);
 
 // exact piecewise srgb conversions, used for gamma space operations and dither
@@ -147,8 +160,19 @@ float FxaaLuma(float3 c){
 	return sqrt(dot(c, float3(0.299, 0.587, 0.114)));
 }
 
+// uvSrcNorm is a FULL-VIEW uv. The view maps into this layer's texture region
+// (identity for the full-view layer; the foveal inset's texture spans only its
+// placement rectangle). Outside that rectangle the inset has no pixels: when
+// the unprocessed full view is bound it supplies them, otherwise the clamp
+// sampler repeats the inset's edge.
 float4 SampleWarped(float2 uvSrcNorm){
-	float4 c = tex.SampleLevel(samp, uvSrcNorm * boundsSize + boundsMin, 0);
+	float2 layerUv = (uvSrcNorm - float2(viewOriginU, viewOriginV)) / float2(viewScaleU, viewScaleV);
+	float4 c;
+	if(viewSrcSizeU > 0.0 && (any(layerUv < 0.0) || any(layerUv > 1.0))){
+		c = viewTex.SampleLevel(samp, uvSrcNorm * float2(viewSrcSizeU, viewSrcSizeV) + float2(viewSrcMinU, viewSrcMinV), 0);
+	}else{
+		c = tex.SampleLevel(samp, layerUv * boundsSize + boundsMin, 0);
+	}
 	// srgb typed views decode in hardware; manualSrgb layers arrive encoded.
 	// (filtering then happens on encoded values, negligible for these warps)
 	if(manualSrgb > 0.5){
@@ -184,9 +208,12 @@ float SampleLutSegmented(float u, float turns){
 }
 
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
-	// the viewport covers exactly the bounds region, so uv is already bounds normalized
+	// the viewport covers exactly the layer's texture region, so uv is already
+	// region normalized. vuv is the same pixel in the eye's FULL view (== uv
+	// for the full-view layer): everything position dependent uses vuv.
+	float2 vuv = uv * float2(viewScaleU, viewScaleV) + float2(viewOriginU, viewOriginV);
 	// ---- distortion resample ----
-	float2 p = uv - center;
+	float2 p = vuv - center;
 	p.y *= aspect;
 	float r = length(p);
 	// segment angle from the PRE-scale aspect-corrected offset, computed
@@ -220,12 +247,12 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 	// source sample offset so content appears moved by -disp. texel
 	// centers sit on the lattice edges (texel 0 = uv 0, texel 255 = uv 1)
 	if(dispEnable > 0.5){
-		float2 duv = uv * (255.0 / 256.0) + (0.5 / 256.0);
+		float2 duv = vuv * (255.0 / 256.0) + (0.5 / 256.0);
 		nSrc += dispMap.SampleLevel(samp, float3(duv, dispEye), 0).xy;
 	}
 	// overlay coordinate: output space normally; content space when warped
 	// overlays are on (overlays then displace exactly like sampled content)
-	float2 ovUv = (overlayWarped > 0.5) ? nSrc : uv;
+	float2 ovUv = (overlayWarped > 0.5) ? nSrc : vuv;
 	float4 color = SampleWarped(nSrc);
 	bool outside = any(nSrc < 0.0) || any(nSrc > 1.0);
 
@@ -236,7 +263,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 	// AA-resolved center against its raw cross neighbors (single pass
 	// compromise: the neighborhood is not itself AA-resolved).
 	if(fxaaEnable > 0.5 && !outside){
-		float2 tf = texelSize / boundsSize;
+		// one texel of THIS layer, in full-view uv (the taps below step in view space)
+		float2 tf = texelSize * float2(viewScaleU, viewScaleV) / boundsSize;
 		float lNW = FxaaLuma(SampleWarped(nSrc + float2(-tf.x, -tf.y)).rgb);
 		float lNE = FxaaLuma(SampleWarped(nSrc + float2( tf.x, -tf.y)).rgb);
 		float lSW = FxaaLuma(SampleWarped(nSrc + float2(-tf.x,  tf.y)).rgb);
@@ -263,7 +291,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 	if(casEnable > 0.5 && !outside){
 		// neighbors around the warped sample position. the warp is near identity
 		// so a plain one texel cross in source space is accurate enough.
-		float2 t = texelSize / boundsSize;
+		// one texel of THIS layer, in full-view uv
+		float2 t = texelSize * float2(viewScaleU, viewScaleV) / boundsSize;
 		float3 up = SampleWarped(nSrc + float2(0, -t.y)).rgb;
 		float3 dn = SampleWarped(nSrc + float2(0, t.y)).rgb;
 		float3 lf = SampleWarped(nSrc + float2(-t.x, 0)).rgb;
@@ -338,16 +367,16 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 		// centered (x 0.30-0.70) so the whole ramp sits inside the
 		// lens sweet spot; the peripheral strip rides at y ~0.8, below
 		// the foveal encode square but still comfortably visible.
-		bool stripA = uv.y > 0.47 && uv.y < 0.53;   // foveal
-		bool stripB = uv.y > 0.78 && uv.y < 0.84;   // peripheral
-		if((stripA || stripB) && uv.x > 0.30 && uv.x < 0.70){
-			float fx = (uv.x - 0.30) / 0.40;
+		bool stripA = vuv.y > 0.47 && vuv.y < 0.53;   // foveal
+		bool stripB = vuv.y > 0.78 && vuv.y < 0.84;   // peripheral
+		if((stripA || stripB) && vuv.x > 0.30 && vuv.x < 0.70){
+			float fx = (vuv.x - 0.30) / 0.40;
 			float patch = min(floor(fx * 17.0), 16.0);
 			float g = patch * 2.0 / 255.0; // sRGB codes 0..32 step 2
 			color.rgb = SrgbToLinear(float3(g, g, g));
 			// white tick row at the strip top marking codes 0/8/16/24/32
 			float stripTop = stripA ? 0.47 : 0.78;
-			if(uv.y - stripTop < 0.006 && fmod(patch, 4.0) < 0.5){
+			if(vuv.y - stripTop < 0.006 && fmod(patch, 4.0) < 0.5){
 				color.rgb = 1.0;
 			}
 		}
@@ -490,7 +519,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 	// ---- gaze debug ring: live calibration of the gaze -> viewport
 	// mapping the dynamic pupil swim pass will reuse ----
 	if(gazeRing > 0.5){
-		float2 gd = uv - float2(gazeU, gazeV);
+		float2 gd = vuv - float2(gazeU, gazeV);
 		gd.y *= aspect;
 		float gr = length(gd);
 		float ring = smoothstep(0.005, 0.002, abs(gr - 0.025));
@@ -561,7 +590,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 				int axis = k / (2 * bits);
 				int bit = (k / 2) % bits;
 				int inv = k % 2;
-				float coord = axis == 0 ? uv.x : uv.y;
+				float coord = axis == 0 ? vuv.x : vuv.y;
 				uint levels = (uint)(1 << bits);
 				uint code = (uint)clamp((int)floor(coord * levels), 0, (int)levels - 1);
 				uint gray = code ^ (code >> 1);

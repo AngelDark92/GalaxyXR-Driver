@@ -2,6 +2,7 @@
 #include "openvr_driver.h"
 #include "../Config/Config.h"
 #include "../Config/SdrColorPolicy.h"
+#include "LayerRouting.h"
 #include <cstdint>
 #include <array>
 
@@ -11,6 +12,10 @@
 // Contract (observed from the vrlink direct mode path):
 // - Layer textures are per eye, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, legacy shared
 //   handles (unTextureFlags == 0), full 0-1 bounds, no depth.
+// - SteamVR 2.19.1+ also submits a foveal inset as layer 2 (own textures; its
+//   bounds are read as the placement in the full view, an assumption the
+//   logs still have to confirm, see LayerRouting.h). It is processed with the
+//   full view, same settings, drawn in full-view coordinates.
 // - Synchronization between the app device and the driver device is done via a
 //   keyed mutex on the sync texture passed to Present. Acquiring it guarantees
 //   the app's rendering into the layer textures has completed; our release
@@ -35,6 +40,10 @@ struct FrameProcessSettings{
 	bool applyColor = true;
 	// stationary dimming factor, 0 bright to 1 black, applied after everything
 	double dimAmount = 0;
+	// the pass moves pixels this frame (distortion curve, alignment shift or
+	// displacement map). Decides whether the foveal inset needs the
+	// unprocessed full view to sample where the warp leaves its texture.
+	bool remapActive = false;
 	// live gaze from the eye tracking tap, sampled on the Present thread.
 	// unit direction in HMD space (origin is the head origin; vrlink
 	// publishes a combined ray with zero origin), valid=false when the tap
@@ -110,6 +119,15 @@ double EvaluateDistortionCurve(const std::vector<StreamFrameDistortionPoint> &po
 bool MapHeadDirToEyeUv(const FrameProcessSettings &settings, int eye,
 	double dirX, double dirY, double dirZ, double &u, double &v);
 
+// The foveal inset of a frame (SteamVR 2.19.1+ layer 2): its texture spans the
+// per eye placement rectangle of the eye's full view. See LayerRouting.h.
+struct FovealInset{
+	vr::SharedTextureHandle_t left = 0;
+	vr::SharedTextureHandle_t right = 0;
+	vr::VRTextureBounds_t leftPlacement = {};
+	vr::VRTextureBounds_t rightPlacement = {};
+};
+
 #ifdef _WIN32
 
 #include <d3d11.h>
@@ -128,14 +146,26 @@ public:
 	// process both eye textures of the scene layer. syncTexture is the direct
 	// mode sync texture whose keyed mutex guards the frame. returns true if the
 	// frame was processed, false if it was skipped (frame is still valid).
+	// `foveal` (optional) is the same frame's inset: it is processed inside the
+	// same sync window with the same settings, in full-view coordinates.
 	bool ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::SharedTextureHandle_t rightEye,
 		const vr::VRTextureBounds_t &leftBounds, const vr::VRTextureBounds_t &rightBounds,
-		vr::SharedTextureHandle_t syncTexture, const FrameProcessSettings &settings);
+		vr::SharedTextureHandle_t syncTexture, const FrameProcessSettings &settings,
+		const FovealInset* foveal = nullptr, bool expectInset = false);
+
+	// process-at-submit mode: the full-view layer was already processed for
+	// this frame by ProcessSceneLayer; the inset arrives with a later
+	// SubmitLayer. Not a new frame: no frame accounting, own sync window.
+	bool ProcessFovealLayer(const FovealInset &foveal, vr::SharedTextureHandle_t syncTexture,
+		const FrameProcessSettings &settings);
 
 	// drop cached opened resources for a destroyed swap texture handle
 	void EvictTexture(vr::SharedTextureHandle_t handle);
-	// drop everything (e.g. DestroyAllSwapTextureSets); cheap, caches repopulate
+	// drop everything; cheap, caches repopulate
 	void EvictAll();
+	// size of a submitted layer texture, for the layer-verdict log lines only.
+	// false when no device exists yet or the handle cannot be opened.
+	bool QueryLayerSize(vr::SharedTextureHandle_t handle, uint32_t &width, uint32_t &height);
 
 private:
 	bool EnsureDevice();
@@ -145,7 +175,57 @@ private:
 	// process one eye region. slice selects the array slice for apps that
 	// submit a single Texture2DArray shared by both eyes (unity single-pass
 	// instanced: slice 0 = left, slice 1 = right); 0 for plain textures.
-	bool ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBounds_t &bounds, int eye, int slice, const FrameProcessSettings &settings);
+	// sourceKey identifies the source swap texture (its shared handle) for
+	// the zero-copy shadow. `bounds` are the submitted bounds: the texture
+	// region for the full view, the placement in the full view for the inset.
+	bool ProcessEye(ID3D11Texture2D* texture, uint64_t sourceKey, const vr::VRTextureBounds_t &bounds,
+		gxr::layers::LayerRole role, int eye, int slice, const FrameProcessSettings &settings);
+	// both eyes of one layer (separate textures, side by side, or one array)
+	bool ProcessLayerEyes(ID3D11Texture2D* left, ID3D11Texture2D* right,
+		vr::SharedTextureHandle_t leftKey, vr::SharedTextureHandle_t rightKey,
+		const vr::VRTextureBounds_t &leftBounds, const vr::VRTextureBounds_t &rightBounds,
+		gxr::layers::LayerRole role, const FrameProcessSettings &settings);
+	bool ProcessFovealEyes(const FovealInset &foveal, const FrameProcessSettings &settings);
+	// publish this submission's shadows after the producing Flush
+	void MarkShadowsFresh();
+	// per-frame inset skip reasons, one line per reason per interval
+	void NoteFovealSkip(gxr::layers::RejectReason reason);
+	gxr::layers::ReasonLog fovealSkipLog;
+	// radius space (height/width of the full-view region, per eye) the inset
+	// must share with the full-view layer; set when that eye is processed
+	float fullViewAspect[2] = {1.0f, 1.0f};
+	bool fullViewAspectValid[2] = {false, false};
+	// the pixel shader source declares the view mapping (a stale hlsl does not)
+	bool shaderHasViewMap = false;
+	// ... and the full-view fallback for samples outside the inset's texture
+	bool shaderHasViewSource = false;
+	// The unprocessed full view of each eye, kept only while a foveal inset is
+	// expected AND the pass warps. Direct-render / copy-back tiers: the
+	// full-view eye copies its layer here INSTEAD of into scratchIn (the same
+	// one copy), so the inset still has the source after the layer is
+	// overwritten. Zero-copy v3 leaves the layer untouched: its SRV is kept.
+	struct ViewSource{
+		ID3D11Texture2D* copy = nullptr;           // persistent copy target
+		ID3D11ShaderResourceView* copySRV = nullptr;
+		uint32_t width = 0, height = 0;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		ID3D11ShaderResourceView* srv = nullptr;   // this frame's source (own reference)
+		gxr::layers::Bounds region;                // its texture region
+		bool manualSrgb = false;
+		uint64_t frame = 0;                        // frameCounter it was captured in
+		uint64_t lastUsedMs = 0;                   // last time the copy target was needed
+	};
+	ViewSource viewSource[2];
+	void ReleaseViewSource(ViewSource &source, bool dropCopy);
+	// frees copy targets unused for viewCopyIdleMs (warp off, inset gone). The
+	// clock restarts every time a frame needs one, so a stream that alternates
+	// never frees and re-allocates.
+	void ReleaseIdleViewCopies();
+	static constexpr uint64_t viewCopyIdleMs = 10000;
+	bool EnsureViewCopy(ViewSource &source, uint32_t width, uint32_t height, DXGI_FORMAT format);
+	// set by ProcessSceneLayer: this frame has (or, at submit time, probably
+	// has) an inset, so the full-view eyes keep their source
+	bool insetExpected = false;
 	// shared array-layer handles already announced in the log (once each)
 	std::set<uint64_t> loggedArrayTextures;
 
@@ -224,6 +304,7 @@ private:
 	ID3D11RenderTargetView* scratchFxRTV = nullptr;
 	std::set<ID3D11Texture2D*> fxaaFallbackLogged;
 	static constexpr size_t maxScratchSets = 4;
+	static constexpr size_t maxShadowSets = gxr::layers::ShadowTable::maxEntries;
 	std::map<uint64_t, ScratchSet> scratchSets;
 	static void ReleaseScratchSet(ScratchSet &set);
 	// deferred scratch eviction: LRU victims are moved here (map entry
@@ -271,6 +352,8 @@ private:
 	std::set<ID3D11Texture2D*> layerRtvFailed;
 	std::set<ID3D11Texture2D*> layerPathLogged;
 	ID3D11RenderTargetView* GetLayerRTV(ID3D11Texture2D* texture, int slice, DXGI_FORMAT rtvFormat);
+	// release the cached RTVs/SRVs and per-texture flags of one texture
+	void ReleaseTextureViews(ID3D11Texture2D* texture);
 	// zero-copy v3: per-layer SRVs (the shader samples the layer DIRECTLY,
 	// no scratchIn copy) and rotating shared shadow sets the warped output
 	// is drawn into. vrlink's staging copy is redirected to read the fresh
@@ -280,23 +363,30 @@ private:
 	std::map<ID3D11Texture2D*, std::array<ID3D11ShaderResourceView*, 2>> layerSRVs;
 	std::set<ID3D11Texture2D*> v3Failed;
 	ID3D11ShaderResourceView* GetLayerSRV(ID3D11Texture2D* texture, int slice, DXGI_FORMAT srvFormat);
+	// one shadow per SOURCE swap texture, keyed by its shared handle (never by
+	// size: the full view, the inset and both eyes are often the same size).
+	// The source swap set already rotates three textures, so a source's
+	// shadow is rewritten only when that source is submitted again.
 	struct ShadowSet{
-		static constexpr int slots = 3;
-		ID3D11Texture2D* tex[slots] = {};
-		HANDLE handle[slots] = {};
-		uint32_t arraySize = 0;
+		ID3D11Texture2D* tex = nullptr;
+		HANDLE handle = nullptr;
+		uint32_t width = 0, height = 0, arraySize = 0;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		uint64_t lastFrame = 0;
-		int index = 0;
 		bool usedThisFrame = false;
 	};
-	std::map<uint64_t, ShadowSet> shadowSets; // key = (w << 32) | h
-	// per-frame dedup of the layer->scratchIn copy: for layouts where both
-	// eyes process the same subresource, the second eye reuses the copy
-	// already made this frame (a full-slice copy of a 5-8K texture, saved
-	// once per frame)
-	std::map<ID3D11Texture2D*, std::array<uint64_t, 2>> layerCopyFrame;
-	bool EnsureShadow(uint32_t width, uint32_t height, DXGI_FORMAT format, uint32_t arraySize, ShadowSet*& outSet);
-	static void ReleaseShadowSet(ShadowSet &set);
+	std::map<uint64_t, ShadowSet> shadowSets; // key = gxr::layers::ShadowKey(source handle)
+	// the layer->scratchIn copy of the current frame: the second eye of a
+	// side by side layout reuses it, but only while scratchIn still holds
+	// exactly that subresource (another same-size layer may have overwritten it)
+	ID3D11Texture2D* scratchInOwner = nullptr;
+	ID3D11Texture2D* scratchInSource = nullptr;
+	UINT scratchInSub = 0;
+	uint64_t scratchInFrame = 0;
+	bool EnsureShadow(uint64_t sourceKey, uint32_t width, uint32_t height, DXGI_FORMAT format, uint32_t arraySize, ShadowSet*& outSet);
+	void ReleaseShadowSet(ShadowSet &set);
+	// drop one source's shadow (and its vrlink-side open) / all of them
+	void EvictShadow(uint64_t sourceKey);
 	uint64_t frameCounter = 0;
 	// layer formats already reported as unsupported (log each once, not
 	// against the errorCount budget, so per-game skips stay visible)
@@ -330,9 +420,11 @@ public:
 	static void UpdateEncoderSettings(const FrameProcessSettings &){}
 	bool ProcessSceneLayer(vr::SharedTextureHandle_t, vr::SharedTextureHandle_t,
 		const vr::VRTextureBounds_t &, const vr::VRTextureBounds_t &,
-		vr::SharedTextureHandle_t, const FrameProcessSettings &){ return false; }
+		vr::SharedTextureHandle_t, const FrameProcessSettings &, const FovealInset* = nullptr, bool = false){ return false; }
+	bool ProcessFovealLayer(const FovealInset &, vr::SharedTextureHandle_t, const FrameProcessSettings &){ return false; }
 	void EvictTexture(vr::SharedTextureHandle_t){}
 	void EvictAll(){}
+	bool QueryLayerSize(vr::SharedTextureHandle_t, uint32_t &, uint32_t &){ return false; }
 };
 
 #endif
