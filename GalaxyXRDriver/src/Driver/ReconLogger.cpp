@@ -36,6 +36,21 @@ constexpr int kVtblCopySubresourceRegion = 46;
 constexpr int kVtblCopyResource          = 47;
 constexpr int kVtblPSSetShaderResources  = 8;
 
+// Identity of a layer texture as the compositor knows it: the shared handle
+// value SubmitLayer carried. GetSharedHandle returns it for the texture vrlink
+// created and for any other COM object opened on the same handle, so the same
+// layer always resolves to one key. 0 = unresolved (the caller passes through).
+uint64_t ResolveSourceKey(ID3D11Resource* resource){
+	if(!resource){ return 0; }
+	IDXGIResource* dxgi = nullptr;
+	if(FAILED(resource->QueryInterface(__uuidof(IDXGIResource), (void**)&dxgi)) || !dxgi){ return 0; }
+	HANDLE handle = nullptr;
+	HRESULT hr = dxgi->GetSharedHandle(&handle);
+	dxgi->Release();
+	if(FAILED(hr) || !handle){ return 0; }
+	return gxr::layers::ShadowKey((uint64_t)(uintptr_t)handle);
+}
+
 void STDMETHODCALLTYPE HookCopyResource(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D11Resource* src){
 	ReconLogger& r = ReconLogger::Get();
 	if(r.Enabled()){
@@ -69,16 +84,20 @@ void STDMETHODCALLTYPE HookCopyResource(ID3D11DeviceContext* ctx, ID3D11Resource
 					ID3D11Device* dev = nullptr;
 					ctx->GetDevice(&dev);
 					if(dev){
-						ID3D11Resource* shadow = ZeroCopyV3::Get().AcquireRedirect(sd.Width, sd.Height, dev);
+						// source identity, not size: equal-sized layers must not share a shadow
+						const uint64_t sourceKey = ResolveSourceKey(src);
+						ID3D11Resource* shadow = ZeroCopyV3::Get().AcquireRedirect(sourceKey, dev);
 						dev->Release();
 						if(shadow){
 							ZeroCopyV3::Get().CountRedirect();
 							sTex->Release();
 							dTex->Release();
 							origCopyResource(ctx, dst, shadow);
+							shadow->Release(); // the reference AcquireRedirect took
 							return;
 						}
-						ZeroCopyV3::Get().CountPassthrough("no fresh shadow (CopyResource)");
+						ZeroCopyV3::Get().CountPassthrough(sourceKey ? "no fresh shadow (CopyResource)"
+							: "unknown source identity (CopyResource)");
 					}
 				}
 			}
@@ -132,16 +151,20 @@ void STDMETHODCALLTYPE HookCopySubresourceRegion(ID3D11DeviceContext* ctx, ID3D1
 					ID3D11Device* dev = nullptr;
 					ctx->GetDevice(&dev);
 					if(dev){
-						ID3D11Resource* shadow = ZeroCopyV3::Get().AcquireRedirect(sd.Width, sd.Height, dev);
+						// source identity, not size: equal-sized layers must not share a shadow
+						const uint64_t sourceKey = ResolveSourceKey(src);
+						ID3D11Resource* shadow = ZeroCopyV3::Get().AcquireRedirect(sourceKey, dev);
 						dev->Release();
 						if(shadow){
 							ZeroCopyV3::Get().CountRedirect();
 							sTex->Release();
 							dTex->Release();
 							origCopySubresourceRegion(ctx, dst, dstSub, dx, dy, dz, shadow, srcSub, box);
+							shadow->Release(); // the reference AcquireRedirect took
 							return;
 						}
-						ZeroCopyV3::Get().CountPassthrough("no fresh shadow");
+						ZeroCopyV3::Get().CountPassthrough(sourceKey ? "no fresh shadow"
+							: "unknown source identity");
 					}
 				}else if(srcIsLayerShape && sameSize){
 					// staging-like copy rejected: say exactly why
@@ -193,6 +216,9 @@ void STDMETHODCALLTYPE HookPSSetShaderResources(ID3D11DeviceContext* ctx, UINT s
 	// AcquireRedirect, so our own layer-sampling draw is never substituted.
 	if(ZeroCopyV3::Get().Armed() && views && num > 0 && num <= 32){
 		ID3D11ShaderResourceView* local[32];
+		// substituted views carry a reference from AcquireRedirectSRV; they are
+		// released after the original bind, which takes the context's own
+		bool substituted[32] = {};
 		bool any = false;
 		ID3D11Device* dev = nullptr;
 		for(UINT i = 0; i < num; i++){
@@ -213,12 +239,16 @@ void STDMETHODCALLTYPE HookPSSetShaderResources(ID3D11DeviceContext* ctx, UINT s
 					if(layerShape){
 						if(!dev){ ctx->GetDevice(&dev); }
 						if(dev && !ZeroCopyV3::Get().IsProcessingDevice(dev)){
-							ID3D11ShaderResourceView* sub = ZeroCopyV3::Get().AcquireRedirectSRV(td.Width, td.Height, dev);
+							// source identity, not size: equal-sized layers must not share a shadow
+							const uint64_t sourceKey = ResolveSourceKey(res);
+							ID3D11ShaderResourceView* sub = ZeroCopyV3::Get().AcquireRedirectSRV(sourceKey, dev);
 							if(sub){
 								local[i] = sub;
+								substituted[i] = true;
 								any = true;
 							}else{
-								ZeroCopyV3::Get().CountPassthrough("no fresh shadow (SRV bind)");
+								ZeroCopyV3::Get().CountPassthrough(sourceKey ? "no fresh shadow (SRV bind)"
+									: "unknown source identity (SRV bind)");
 							}
 						}
 					}
@@ -231,6 +261,9 @@ void STDMETHODCALLTYPE HookPSSetShaderResources(ID3D11DeviceContext* ctx, UINT s
 		if(any){
 			ZeroCopyV3::Get().CountRedirect();
 			origPSSetShaderResources(ctx, start, num, local);
+			for(UINT i = 0; i < num; i++){
+				if(substituted[i]){ local[i]->Release(); }
+			}
 			return;
 		}
 	}

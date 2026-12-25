@@ -140,8 +140,10 @@ void ReconLogger::NoteLayerDimensions(uint32_t, uint32_t) { UnexpectedEyeProcess
 void ReconLogger::ResetSuppression() { UnexpectedEyeProcessing(); }
 ZeroCopyV3& ZeroCopyV3::Get() { static ZeroCopyV3 instance; return instance; }
 void ZeroCopyV3::SetProcessingDevice(ID3D11Device*) { UnexpectedEyeProcessing(); }
-void ZeroCopyV3::PublishShadow(uint32_t, uint32_t, int, HANDLE) { UnexpectedEyeProcessing(); }
-void ZeroCopyV3::MarkFresh(uint32_t, uint32_t, int) { UnexpectedEyeProcessing(); }
+void ZeroCopyV3::PublishShadow(uint64_t, HANDLE) { UnexpectedEyeProcessing(); }
+void ZeroCopyV3::MarkFresh(uint64_t) { UnexpectedEyeProcessing(); }
+void ZeroCopyV3::EvictSource(uint64_t) { UnexpectedEyeProcessing(); }
+void ZeroCopyV3::EvictAll() { UnexpectedEyeProcessing(); }
 void ZeroCopyV3::MaybeHeartbeat() { UnexpectedEyeProcessing(); }
 
 int main() {

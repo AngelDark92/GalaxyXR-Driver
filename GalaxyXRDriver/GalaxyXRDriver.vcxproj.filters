@@ -45,6 +45,9 @@
     <ClInclude Include="src\Driver\ZeroCopy.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\Driver\LayerRouting.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\Config\StreamTiers.h">
       <Filter>Header Files</Filter>
     </ClInclude>

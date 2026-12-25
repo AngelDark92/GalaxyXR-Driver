@@ -133,10 +133,17 @@ cbuffer Params : register(b0){
 	float3 hby; float padD;
 	float3 hbz; float padE;
 	float alignShiftU; float alignShiftV; float segCount; float tuneSegIdx;
-	float tuneSegCount; float fxaaEnable; float padI; float padJ;
+	float tuneSegCount; float fxaaEnable; float viewOriginU; float viewOriginV;
+	float bfRampBar; float bfRangeMode; float bfShadowFloor; float bfKnee;
+	float gridOpaque; float bfBlackPoint; float viewScaleU; float viewScaleV;
+	float dispEnable; float dispEye; float brightness; float blackout;
+	float calibPattern; float calibBits; float calibLevel; float calibEyeActive;
+	float gridDesat; float gridLevel; float captureOtherBlack; float padO;
+	float viewSrcMinU; float viewSrcMinV; float viewSrcSizeU; float viewSrcSizeV;
 };
 Texture2D<float4> tex : register(t0);
 Texture2D<float4> lut : register(t1);
+Texture2D<float4> viewTex : register(t3);
 SamplerState samp : register(s0);
 
 float3 LinearToSrgb(float3 c){
@@ -153,7 +160,12 @@ float SampleLutRow(float u, float row){
 }
 
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
-	float2 p = uv - center;
+	// full-view uv of this pixel: identity for the full-view layer, the
+	// inset's placement for the foveal layer
+	float2 viewOrigin = float2(viewOriginU, viewOriginV);
+	float2 viewScale = float2(viewScaleU, viewScaleV);
+	float2 vuv = uv * viewScale + viewOrigin;
+	float2 p = vuv - center;
 	p.y *= aspect;
 	float r = length(p);
 	float u = r / lutMaxR;
@@ -172,7 +184,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0{
 	p *= s;
 	p.y /= aspect;
 	float2 nSrc = p + center;
-	float4 color = tex.SampleLevel(samp, nSrc * boundsSize + boundsMin, 0);
+	float2 layerUv = (nSrc - viewOrigin) / viewScale;
+	float4 color;
+	if(viewSrcSizeU > 0.0 && (any(layerUv < 0.0) || any(layerUv > 1.0))){
+		color = viewTex.SampleLevel(samp, nSrc * float2(viewSrcSizeU, viewSrcSizeV) + float2(viewSrcMinU, viewSrcMinV), 0);
+	}else{
+		color = tex.SampleLevel(samp, layerUv * boundsSize + boundsMin, 0);
+	}
 	if(manualSrgb > 0.5){
 		color.rgb = SrgbToLinear(color.rgb);
 	}
@@ -223,13 +241,16 @@ struct FrameProcessorConstants{
 	float alignShiftU, alignShiftV, segCount, tuneSegIdx;
 	// per-band layouts: the CURRENT band's segment count for the sector
 	// highlight (the sampling row count above may be larger)
-	float tuneSegCount, fxaaEnable, padI, padJ;
+	// viewOrigin* / viewScale* promoted from padI/padJ and padL/padM (cbuffer
+	// size and every prior offset unchanged): where this layer's texture
+	// sits in the eye's full view. 0,0 / 1,1 for the full-view layer.
+	float tuneSegCount, fxaaEnable, viewOriginU, viewOriginV;
 	// black floor: ramp bar enable, range remap mode (0/1/2), shadow
 	// lift floor in sRGB code units (-1 = lift disabled), knee code
 	float bfRampBar, bfRangeMode, bfShadowFloor, bfKnee;
 	// sboys camera grid: opaque background flag; bfBlackPoint =
 	// adjustable black point in sRGB code units (0 = off)
-	float gridOpaque, bfBlackPoint, padL, padM;
+	float gridOpaque, bfBlackPoint, viewScaleU, viewScaleV;
 	// displacement map: enable flag + array slice for this eye; general
 	// brightness multiplier; blackout override
 	float dispEnable, dispEye, brightness, blackout;
@@ -239,6 +260,9 @@ struct FrameProcessorConstants{
 	// capture mode: desaturate + dim scene under the grid; grid line
 	// level (linear) for the sboys pattern
 	float gridDesat, gridLevel, captureOtherBlack, padO;
+	// foveal inset only: texture region (min, size) of the eye's unprocessed
+	// full-view source bound at t3; size 0 = nothing bound
+	float viewSrcMinU, viewSrcMinV, viewSrcSizeU, viewSrcSizeV;
 };
 
 // map a layer texture format to the scratch format and shader mode used to
@@ -538,6 +562,10 @@ bool FrameProcessor::EnsureShaders(){
 		bool hasAuxMarkers = source.find("dotMode > 2.5") != std::string::npos;
 		bool hasDispMap = source.find("dispEnable > 0.5") != std::string::npos;
 		bool hasCalib = source.find("calibPattern > -0.5") != std::string::npos;
+		// the foveal inset needs the view mapping; a stale hlsl without it
+		// leaves the inset untouched (logged when an inset shows up)
+		shaderHasViewMap = source.find("float2(viewScaleU") != std::string::npos;
+		shaderHasViewSource = source.find("viewSrcSizeU > 0.0") != std::string::npos;
 		// 2026-09-19 SDR10 baseline: pin the EXACT source in the log
 		// (FNV-1a 64). the embedded fallback declares the same cbuffer
 		// (layout identity) but does not apply the color controls, so
@@ -554,6 +582,9 @@ bool FrameProcessor::EnsureShaders(){
 			hasAlignShift ? "yes" : "NO - stale hlsl?", hasSegments ? "yes" : "NO - stale hlsl?", hasFxaa ? "yes" : "NO - stale hlsl?", fxaaShader ? "yes" : "NO - file missing?");
 		if(!hasAuxMarkers){
 			DriverLog("FrameProcessor: aux markers (center cross / tip marker): NO - stale hlsl?");
+		}
+		if(!shaderHasViewMap){
+			DriverLog("FrameProcessor: foveal inset view mapping: NO - stale hlsl? (an inset layer would be left untouched)");
 		}
 		if(!hasDispMap || !hasCalib){
 			DriverLog("FrameProcessor: displacement map: %s, calibration patterns/blackout: %s",
@@ -616,6 +647,9 @@ bool FrameProcessor::EnsureScratch(uint32_t width, uint32_t height, DXGI_FORMAT 
 		return true;
 	}
 
+	// a new or recycled scratchIn address never matches the copy dedup owner
+	scratchInSource = nullptr;
+	scratchInOwner = nullptr;
 	ScratchSet set;
 	D3D11_TEXTURE2D_DESC desc = {};
 	desc.Width = width;
@@ -1122,27 +1156,77 @@ ID3D11ShaderResourceView* FrameProcessor::GetLayerSRV(ID3D11Texture2D* texture, 
 	return srv;
 }
 
-void FrameProcessor::ReleaseShadowSet(ShadowSet &set){
-	for(int i = 0; i < ShadowSet::slots; i++){
-		if(set.tex[i]){
-			set.tex[i]->Release();
-			set.tex[i] = nullptr;
+void FrameProcessor::ReleaseTextureViews(ID3D11Texture2D* texture){
+	auto rtvIt = layerRTVs.find(texture);
+	if(rtvIt != layerRTVs.end()){
+		for(auto *rtv : rtvIt->second){
+			if(rtv){ rtv->Release(); }
 		}
-		set.handle[i] = nullptr;
+		layerRTVs.erase(rtvIt);
+	}
+	auto srvIt = layerSRVs.find(texture);
+	if(srvIt != layerSRVs.end()){
+		for(auto *srv : srvIt->second){
+			if(srv){ srv->Release(); }
+		}
+		layerSRVs.erase(srvIt);
+	}
+	layerRtvFailed.erase(texture);
+	layerPathLogged.erase(texture);
+	v3Failed.erase(texture);
+	fxaaFallbackLogged.erase(texture);
+	if(scratchInSource == texture){
+		scratchInSource = nullptr;
 	}
 }
 
-bool FrameProcessor::EnsureShadow(uint32_t width, uint32_t height, DXGI_FORMAT format, uint32_t arraySize, ShadowSet*& outSet){
-	uint64_t key = ((uint64_t)width << 32) | height;
-	auto found = shadowSets.find(key);
-	if(found != shadowSets.end() && found->second.arraySize != arraySize){
-		// layer shape changed under the same size key: rebuild
+void FrameProcessor::ReleaseShadowSet(ShadowSet &set){
+	if(set.tex){
+		ReleaseTextureViews(set.tex);
+		set.tex->Release();
+		set.tex = nullptr;
+	}
+	set.handle = nullptr;
+}
+
+void FrameProcessor::EvictShadow(uint64_t sourceKey){
+	auto found = shadowSets.find(sourceKey);
+	if(found != shadowSets.end()){
 		ReleaseShadowSet(found->second);
 		shadowSets.erase(found);
+	}
+	ZeroCopyV3::Get().EvictSource(sourceKey);
+}
+
+bool FrameProcessor::EnsureShadow(uint64_t sourceKey, uint32_t width, uint32_t height, DXGI_FORMAT format, uint32_t arraySize, ShadowSet*& outSet){
+	if(!gxr::layers::ShadowKeyKnown(sourceKey)){
+		// no source identity: no shadow, the layer passes through
+		PROCESSOR_ERROR("zero-copy v3: source texture identity unknown, layer left untouched");
+		return false;
+	}
+	auto found = shadowSets.find(sourceKey);
+	if(found != shadowSets.end() && (found->second.width != width || found->second.height != height
+			|| found->second.format != format || found->second.arraySize != arraySize)){
+		// the handle value now names a different texture shape (handle reuse
+		// after a destroy we were not told about): rebuild
+		EvictShadow(sourceKey);
 		found = shadowSets.end();
 	}
 	if(found == shadowSets.end()){
+		// bounded: drop the least recently used shadow beyond the cap
+		while(shadowSets.size() >= maxShadowSets){
+			auto lru = shadowSets.begin();
+			for(auto it = shadowSets.begin(); it != shadowSets.end(); ++it){
+				if(it->second.lastFrame < lru->second.lastFrame){
+					lru = it;
+				}
+			}
+			EvictShadow(lru->first);
+		}
 		ShadowSet set;
+		set.width = width;
+		set.height = height;
+		set.format = format;
 		set.arraySize = arraySize;
 		D3D11_TEXTURE2D_DESC desc = {};
 		desc.Width = width;
@@ -1156,70 +1240,138 @@ bool FrameProcessor::EnsureShadow(uint32_t width, uint32_t height, DXGI_FORMAT f
 		// legacy-shared, matching the layer's own sharing mode (misc=0x2):
 		// vrlink's device opens the handle in the copy detour
 		desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-		bool ok = true;
-		for(int i = 0; i < ShadowSet::slots && ok; i++){
-			if(FAILED(device->CreateTexture2D(&desc, nullptr, &set.tex[i])) || !set.tex[i]){
-				ok = false;
-				break;
-			}
+		bool ok = SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &set.tex)) && set.tex;
+		if(ok){
 			IDXGIResource* dxgi = nullptr;
-			if(FAILED(set.tex[i]->QueryInterface(__uuidof(IDXGIResource), (void**)&dxgi)) || !dxgi){
-				ok = false;
-				break;
-			}
-			HRESULT hr = dxgi->GetSharedHandle(&set.handle[i]);
-			dxgi->Release();
-			if(FAILED(hr) || !set.handle[i]){
-				ok = false;
-				break;
+			ok = SUCCEEDED(set.tex->QueryInterface(__uuidof(IDXGIResource), (void**)&dxgi)) && dxgi;
+			if(ok){
+				HRESULT hr = dxgi->GetSharedHandle(&set.handle);
+				dxgi->Release();
+				ok = SUCCEEDED(hr) && set.handle;
 			}
 		}
 		if(!ok){
 			ReleaseShadowSet(set);
-			PROCESSOR_ERROR("zero-copy v3: shadow set creation failed for %ux%u", width, height);
+			PROCESSOR_ERROR("zero-copy v3: shadow creation failed for %ux%u", width, height);
 			return false;
 		}
-		for(int i = 0; i < ShadowSet::slots; i++){
-			ZeroCopyV3::Get().PublishShadow(width, height, i, set.handle[i]);
-		}
-		found = shadowSets.emplace(key, set).first;
+		ZeroCopyV3::Get().PublishShadow(sourceKey, set.handle);
+		found = shadowSets.emplace(sourceKey, set).first;
 	}
 	ShadowSet &set = found->second;
-	// rotate once per frame; both eyes / slices of a frame share the slot
-	if(set.lastFrame != frameCounter){
-		set.lastFrame = frameCounter;
-		set.index = (set.index + 1) % ShadowSet::slots;
-	}
-	set.usedThisFrame = true;
+	set.lastFrame = frameCounter;
 	outSet = &set;
+	return true;
+}
+
+void FrameProcessor::MarkShadowsFresh(){
+	for(auto &pair : shadowSets){
+		if(pair.second.usedThisFrame){
+			pair.second.usedThisFrame = false;
+			ZeroCopyV3::Get().MarkFresh(pair.first);
+		}
+	}
+}
+
+void FrameProcessor::NoteFovealSkip(gxr::layers::RejectReason reason){
+	if(fovealSkipLog.Allow(reason, (double)NowMs() / 1000.0)){
+		const bool drawn = reason == gxr::layers::RejectReason::ShaderWithoutViewSource
+			|| reason == gxr::layers::RejectReason::ViewSourceMissing;
+		DriverLog("FrameProcessor: foveal inset %s: %s", drawn ? "drawn without full-view edge source" : "left untouched",
+			gxr::layers::ReasonText(reason));
+	}
+}
+
+void FrameProcessor::ReleaseViewSource(ViewSource &source, bool dropCopy){
+	if(source.srv){
+		source.srv->Release();
+		source.srv = nullptr;
+	}
+	source.frame = 0;
+	if(dropCopy){
+		if(source.copySRV){ source.copySRV->Release(); source.copySRV = nullptr; }
+		if(source.copy){ source.copy->Release(); source.copy = nullptr; }
+		source.width = source.height = 0;
+		source.format = DXGI_FORMAT_UNKNOWN;
+	}
+}
+
+void FrameProcessor::ReleaseIdleViewCopies(){
+	const uint64_t now = NowMs();
+	for(ViewSource &source : viewSource){
+		if(source.copy && now - source.lastUsedMs > viewCopyIdleMs){
+			ReleaseViewSource(source, true);
+		}
+	}
+}
+
+bool FrameProcessor::EnsureViewCopy(ViewSource &source, uint32_t width, uint32_t height, DXGI_FORMAT format){
+	source.lastUsedMs = NowMs();
+	if(source.copy && source.width == width && source.height == height && source.format == format){
+		return true;
+	}
+	ReleaseViewSource(source, true);
+	D3D11_TEXTURE2D_DESC desc = {};
+	desc.Width = width;
+	desc.Height = height;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = format;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	if(FAILED(device->CreateTexture2D(&desc, nullptr, &source.copy)) || !source.copy){
+		source.copy = nullptr;
+		PROCESSOR_ERROR("FrameProcessor: failed to create the full-view source copy %ux%u", width, height);
+		return false;
+	}
+	if(FAILED(device->CreateShaderResourceView(source.copy, nullptr, &source.copySRV)) || !source.copySRV){
+		source.copySRV = nullptr;
+		ReleaseViewSource(source, true);
+		PROCESSOR_ERROR("FrameProcessor: failed to create the full-view source view %ux%u", width, height);
+		return false;
+	}
+	source.width = width;
+	source.height = height;
+	source.format = format;
 	return true;
 }
 
 void FrameProcessor::EvictTexture(vr::SharedTextureHandle_t handle){
 	std::lock_guard<std::mutex> guard(lock);
+	// the source's shadow is keyed by the same handle identity
+	EvictShadow(gxr::layers::ShadowKey((uint64_t)handle));
 	auto it = openedTextures.find((uint64_t)handle);
 	if(it != openedTextures.end()){
-		auto rtvIt = layerRTVs.find(it->second);
-		if(rtvIt != layerRTVs.end()){
-			for(auto *rtv : rtvIt->second){
-				if(rtv){ rtv->Release(); }
-			}
-			layerRTVs.erase(rtvIt);
+		// a kept zero-copy full-view source names this texture: let it go
+		for(ViewSource &source : viewSource){
+			if(!source.srv){ continue; }
+			ID3D11Resource* resource = nullptr;
+			source.srv->GetResource(&resource);
+			const bool names = resource == it->second;
+			if(resource){ resource->Release(); }
+			if(names){ ReleaseViewSource(source, false); }
 		}
-		auto srvIt = layerSRVs.find(it->second);
-		if(srvIt != layerSRVs.end()){
-			for(auto *srv : srvIt->second){
-				if(srv){ srv->Release(); }
-			}
-			layerSRVs.erase(srvIt);
-		}
-		layerRtvFailed.erase(it->second);
-		layerPathLogged.erase(it->second);
-		layerCopyFrame.erase(it->second);
-		v3Failed.erase(it->second);
+		ReleaseTextureViews(it->second);
 		it->second->Release();
 		openedTextures.erase(it);
 	}
+}
+
+bool FrameProcessor::QueryLayerSize(vr::SharedTextureHandle_t handle, uint32_t &width, uint32_t &height){
+	std::lock_guard<std::mutex> guard(lock);
+	if(!device || handle == 0){
+		return false;
+	}
+	ID3D11Texture2D* texture = OpenShared(handle);
+	if(!texture){
+		return false;
+	}
+	D3D11_TEXTURE2D_DESC desc = {};
+	texture->GetDesc(&desc);
+	width = desc.Width;
+	height = desc.Height;
+	return true;
 }
 
 void FrameProcessor::EvictAll(){
@@ -1227,6 +1379,15 @@ void FrameProcessor::EvictAll(){
 	// pending scratch evictions: release now - teardown is already a load
 	// boundary and stranding aged victims across it would leak VRAM
 	DrainPendingEvictions(true);
+	// shadows belong to source handles that no longer exist
+	for(auto &pair : shadowSets){
+		ReleaseShadowSet(pair.second);
+	}
+	shadowSets.clear();
+	ZeroCopyV3::Get().EvictAll();
+	for(ViewSource &source : viewSource){
+		ReleaseViewSource(source, true);
+	}
 	for(auto &pair : layerRTVs){
 		for(auto *rtv : pair.second){
 			if(rtv){ rtv->Release(); }
@@ -1241,8 +1402,9 @@ void FrameProcessor::EvictAll(){
 	layerSRVs.clear();
 	layerRtvFailed.clear();
 	layerPathLogged.clear();
-	layerCopyFrame.clear();
 	v3Failed.clear();
+	scratchInSource = nullptr;
+	scratchInOwner = nullptr;
 	for(auto &pair : openedTextures){
 		pair.second->Release();
 	}
@@ -1259,7 +1421,28 @@ void FrameProcessor::EvictAll(){
 	scratchOutRTV = nullptr;
 }
 
-bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBounds_t &bounds, int eye, int slice, const FrameProcessSettings &settings){
+bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, uint64_t sourceKey, const vr::VRTextureBounds_t &submittedBounds,
+		gxr::layers::LayerRole role, int eye, int slice, const FrameProcessSettings &settings){
+	// full view: the submitted bounds are the texture region and the view map
+	// is the identity (unchanged behaviour). inset: the whole texture is image
+	// content and the submitted bounds are where it sits in the full view.
+	const gxr::layers::Bounds submitted = { submittedBounds.uMin, submittedBounds.vMin, submittedBounds.uMax, submittedBounds.vMax };
+	const gxr::layers::Bounds region = gxr::layers::TextureRegion(role, submitted);
+	const gxr::layers::ViewMap view = gxr::layers::ViewMapFor(role, submitted);
+	const bool foveal = role == gxr::layers::LayerRole::Foveal;
+	if(foveal){
+		// the inset draws in the full-view layer's radius space; without a
+		// processed full view for this eye, or a shader that knows the view
+		// mapping, it would be mislocated, so it is left untouched
+		if(!shaderHasViewMap){
+			NoteFovealSkip(gxr::layers::RejectReason::ShaderWithoutViewMap);
+			return false;
+		}
+		if(eye < 0 || eye > 1 || !fullViewAspectValid[eye]){
+			NoteFovealSkip(gxr::layers::RejectReason::FullViewNotProcessed);
+			return false;
+		}
+	}
 	D3D11_TEXTURE2D_DESC desc = {};
 	texture->GetDesc(&desc);
 	if(settings.config.reconLogger){
@@ -1291,8 +1474,8 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 	if(settings.config.zeroCopyV3 && v3Failed.find(texture) == v3Failed.end()){
 		ReconLogger::Get().InstallOnce(context);
 		layerSRV = GetLayerSRV(texture, slice, mappedScratchFormat);
-		if(layerSRV && EnsureShadow(desc.Width, desc.Height, desc.Format, desc.ArraySize, shadow)){
-			shadowRTV = GetLayerRTV(shadow->tex[shadow->index], slice, layerRtvFormat);
+		if(layerSRV && EnsureShadow(sourceKey, desc.Width, desc.Height, desc.Format, desc.ArraySize, shadow)){
+			shadowRTV = GetLayerRTV(shadow->tex, slice, layerRtvFormat);
 		}
 		if(shadowRTV){
 			v3Active = true;
@@ -1331,14 +1514,31 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 	// bug). the subresource form is legal for both plain and array layers.
 	// v3 samples the layer directly: no copy at all.
 	UINT layerSub = D3D11CalcSubresource(0, (UINT)slice, desc.MipLevels);
-	if(!v3Active){
-		// skip the copy if this exact subresource was already copied into
-		// this scratch THIS frame (side-by-side layouts process the same
-		// slice twice; nothing else writes scratchIn in between)
-		uint64_t &lastFrame = layerCopyFrame[texture][slice];
-		if(lastFrame != frameCounter){
+	// the unprocessed full view the foveal inset may need where the warp moves
+	// a sample off its own texture. Only while an inset is expected and the
+	// pass warps. The direct/copy-back tiers copy the layer into the eye's
+	// ViewSource INSTEAD of scratchIn (still one copy, the shader samples
+	// that copy), so the source survives the in-place overwrite and the
+	// inset's own scratch copy cannot clobber it. v3 keeps the layer's SRV.
+	const bool keepViewSource = !foveal && insetExpected && settings.remapActive && eye >= 0 && eye <= 1;
+	ID3D11ShaderResourceView* viewCopySRV = nullptr;
+	if(keepViewSource && !v3Active
+			&& EnsureViewCopy(viewSource[eye], desc.Width, desc.Height, mappedScratchFormat)){
+		context->CopySubresourceRegion(viewSource[eye].copy, 0, 0, 0, 0, texture, layerSub, nullptr);
+		viewCopySRV = viewSource[eye].copySRV;
+	}
+	if(!v3Active && !viewCopySRV){
+		// skip the copy only if scratchIn still holds this exact subresource
+		// from THIS frame (side-by-side layouts process the same slice twice).
+		// Another same-size layer (the foveal inset, the other eye) shares
+		// the scratch set and overwrites it, so the owner is tracked.
+		if(!(scratchInOwner == scratchIn && scratchInSource == texture && scratchInSub == layerSub
+				&& scratchInFrame == frameCounter)){
 			context->CopySubresourceRegion(scratchIn, 0, 0, 0, 0, texture, layerSub, nullptr);
-			lastFrame = frameCounter;
+			scratchInOwner = scratchIn;
+			scratchInSource = texture;
+			scratchInSub = layerSub;
+			scratchInFrame = frameCounter;
 		}
 	}
 
@@ -1606,8 +1806,8 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 		constants.alignShiftU = (float)(-alignH);
 		constants.alignShiftV = (float)(alignV);
 	}
-	float uMin = (float)bounds.uMin, vMin = (float)bounds.vMin;
-	float uSize = (float)(bounds.uMax - bounds.uMin), vSize = (float)(bounds.vMax - bounds.vMin);
+	float uMin = (float)region.uMin, vMin = (float)region.vMin;
+	float uSize = (float)(region.uMax - region.uMin), vSize = (float)(region.vMax - region.vMin);
 	if(uSize == 0){ uSize = 1; }
 	if(vSize == 0){ vSize = 1; }
 	constants.boundsMin[0] = uMin;
@@ -1616,7 +1816,37 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 	constants.boundsSize[1] = vSize;
 	constants.texelSize[0] = 1.0f / desc.Width;
 	constants.texelSize[1] = 1.0f / desc.Height;
-	constants.aspect = desc.Width != 0 ? (float)((double)desc.Height * vSize / ((double)desc.Width * uSize)) : 1.0f;
+	// radius space: always the FULL-view layer's, so a ring or a warp is the
+	// same shape in both layers
+	const float eyeAspect = foveal ? fullViewAspect[eye] : gxr::layers::RegionAspect(desc.Width, desc.Height, region);
+	constants.aspect = eyeAspect;
+	// where this layer's texture sits in the eye's full view (identity for the
+	// full-view layer): the shader evaluates distortion, alignment, the
+	// displacement map and every overlay in full-view coordinates
+	constants.viewOriginU = view.originU;
+	constants.viewOriginV = view.originV;
+	constants.viewScaleU = view.scaleU;
+	constants.viewScaleV = view.scaleV;
+	// inset only: where the warp leaves the inset's texture, sample the
+	// eye's unprocessed full view instead of repeating the inset's edge row.
+	// Nothing to bind (and nothing paid) without a warp.
+	ID3D11ShaderResourceView* viewSrcBound = nullptr;
+	if(foveal && settings.remapActive){
+		const ViewSource &vs = viewSource[eye];
+		if(!shaderHasViewSource){
+			NoteFovealSkip(gxr::layers::RejectReason::ShaderWithoutViewSource);
+		}else if(vs.srv && vs.frame == frameCounter && vs.manualSrgb == manualSrgb){
+			viewSrcBound = vs.srv;
+			float vsU = (float)(vs.region.uMax - vs.region.uMin);
+			float vsV = (float)(vs.region.vMax - vs.region.vMin);
+			constants.viewSrcMinU = (float)vs.region.uMin;
+			constants.viewSrcMinV = (float)vs.region.vMin;
+			constants.viewSrcSizeU = vsU != 0 ? vsU : 1.0f;
+			constants.viewSrcSizeV = vsV != 0 ? vsV : 1.0f;
+		}else{
+			NoteFovealSkip(gxr::layers::RejectReason::ViewSourceMissing);
+		}
+	}
 	// effective tint/matrix (2026-09-19 SDR10 baseline: neutral 1/1/1 and
 	// no matrix while active, exact stored values while inactive)
 	constants.colorMultiplier[0] = (float)policy.colorMultiplier.r;
@@ -1656,7 +1886,7 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		context->VSSetShader(vertexShader, nullptr, 0);
 		context->PSSetShader(fxaaShader, nullptr, 0);
-		ID3D11ShaderResourceView* fxSrvs[1] = { scratchInSRV };
+		ID3D11ShaderResourceView* fxSrvs[1] = { viewCopySRV ? viewCopySRV : scratchInSRV };
 		context->PSSetShaderResources(0, 1, fxSrvs);
 		context->PSSetSamplers(0, 1, &sampler);
 		context->PSSetConstantBuffers(0, 1, &constantBuffer);
@@ -1668,8 +1898,9 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	context->VSSetShader(vertexShader, nullptr, 0);
 	context->PSSetShader(pixelShader, nullptr, 0);
-	ID3D11ShaderResourceView* srvs[3] = { fxaaQualityActive ? scratchFxSRV : (v3Active ? layerSRV : scratchInSRV), lutSRV, dispActive ? dispSRV : nullptr };
-	context->PSSetShaderResources(0, 3, srvs);
+	ID3D11ShaderResourceView* srvs[4] = { fxaaQualityActive ? scratchFxSRV : (v3Active ? layerSRV : (viewCopySRV ? viewCopySRV : scratchInSRV)),
+		lutSRV, dispActive ? dispSRV : nullptr, viewSrcBound };
+	context->PSSetShaderResources(0, viewSrcBound ? 4 : 3, srvs);
 	context->PSSetSamplers(0, 1, &sampler);
 	context->PSSetConstantBuffers(0, 1, &constantBuffer);
 	context->RSSetViewports(1, &viewport);
@@ -1677,6 +1908,27 @@ bool FrameProcessor::ProcessEye(ID3D11Texture2D* texture, const vr::VRTextureBou
 	context->OMSetRenderTargets(1, &target, nullptr);
 	context->Draw(3, 0);
 	context->ClearState();
+	if(v3Active){
+		// only a shadow that was actually drawn this submission can be
+		// published as fresh
+		shadow->usedThisFrame = true;
+	}
+	if(!foveal && eye >= 0 && eye <= 1){
+		fullViewAspect[eye] = eyeAspect;
+		fullViewAspectValid[eye] = true;
+		// publish this frame's unprocessed source for the inset (or drop the
+		// previous frame's reference)
+		ViewSource &vs = viewSource[eye];
+		ReleaseViewSource(vs, false);
+		ID3D11ShaderResourceView* kept = v3Active ? layerSRV : viewCopySRV;
+		if(keepViewSource && kept){
+			kept->AddRef();
+			vs.srv = kept;
+			vs.region = region;
+			vs.manualSrgb = manualSrgb;
+			vs.frame = frameCounter;
+		}
+	}
 
 	if(!directRTV && !v3Active){
 		// fallback path: copy only the bounds region back into the layer
@@ -1802,9 +2054,62 @@ void FrameProcessor::UpdateEncoderSettings(const FrameProcessSettings &settings)
 	}
 }
 
+bool FrameProcessor::ProcessLayerEyes(ID3D11Texture2D* left, ID3D11Texture2D* right,
+		vr::SharedTextureHandle_t leftKey, vr::SharedTextureHandle_t rightKey,
+		const vr::VRTextureBounds_t &leftBounds, const vr::VRTextureBounds_t &rightBounds,
+		gxr::layers::LayerRole role, const FrameProcessSettings &settings){
+	bool ok = true;
+	// single-pass-instanced apps (Demeo, Beat Saber, ...) submit ONE
+	// Texture2DArray shared by both eyes: slice 0 = left, slice 1 = right.
+	// detect it from the opened texture and route each eye to its slice.
+	UINT leftSlices = 1;
+	if(left){
+		D3D11_TEXTURE2D_DESC leftDesc = {};
+		left->GetDesc(&leftDesc);
+		leftSlices = leftDesc.ArraySize;
+	}
+	// an inset is one texture per eye, or one array with a slice per eye. A
+	// single non-array texture for both eyes has no per-eye regions (an eye
+	// would draw over the whole inset): array slices are only visible here
+	if(role == gxr::layers::LayerRole::Foveal && left && left == right && leftSlices < 2){
+		NoteFovealSkip(gxr::layers::RejectReason::SharedInsetTexture);
+		return false;
+	}
+	const uint64_t leftId = gxr::layers::ShadowKey((uint64_t)leftKey);
+	const uint64_t rightId = gxr::layers::ShadowKey((uint64_t)rightKey);
+	if(left && leftSlices >= 2 && (right == left || !right)){
+		if(loggedArrayTextures.insert((uint64_t)leftKey).second){
+			DriverLog("FrameProcessor: layer is a texture array (%u slices), processing per-slice (single-pass instanced app)", leftSlices);
+		}
+		ok &= ProcessEye(left, leftId, leftBounds, role, 0, 0, settings);
+		ok &= ProcessEye(left, leftId, rightBounds, role, 1, 1, settings);
+	}else{
+		if(left){
+			ok &= ProcessEye(left, leftId, leftBounds, role, 0, 0, settings);
+		}
+		bool boundsDiffer = memcmp(&leftBounds, &rightBounds, sizeof(vr::VRTextureBounds_t)) != 0;
+		if(right && (right != left || boundsDiffer)){
+			ok &= ProcessEye(right, rightId, rightBounds, role, 1, 0, settings);
+		}
+	}
+	return ok;
+}
+
+bool FrameProcessor::ProcessFovealEyes(const FovealInset &foveal, const FrameProcessSettings &settings){
+	ID3D11Texture2D* left = OpenShared(foveal.left);
+	ID3D11Texture2D* right = OpenShared(foveal.right);
+	if(!left || !right){
+		// OpenShared logged the failure; the inset stays untouched
+		return false;
+	}
+	return ProcessLayerEyes(left, right, foveal.left, foveal.right, foveal.leftPlacement, foveal.rightPlacement,
+		gxr::layers::LayerRole::Foveal, settings);
+}
+
 bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::SharedTextureHandle_t rightEye,
 	const vr::VRTextureBounds_t &leftBounds, const vr::VRTextureBounds_t &rightBounds,
-	vr::SharedTextureHandle_t syncTexture, const FrameProcessSettings &settings){
+	vr::SharedTextureHandle_t syncTexture, const FrameProcessSettings &settings,
+	const FovealInset* foveal, bool expectInset){
 	std::lock_guard<std::mutex> guard(lock);
 
 	// 2026-09-26: OFF bypasses the diagnostic clocks/counters as well as
@@ -1912,6 +2217,10 @@ bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::Sh
 	if(!EnsureDevice() || !EnsureShaders()){
 		return false;
 	}
+	// the inset borrows the full-view layer's radius space: forget last
+	// frame's before anything below can fail, so an inset can never follow a
+	// full view that was not processed this frame
+	fullViewAspectValid[0] = fullViewAspectValid[1] = false;
 	if(!BakeLutIfNeeded(settings.config)){
 		return false;
 	}
@@ -1971,29 +2280,14 @@ bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::Sh
 	bool ok = true;
 	ID3D11Texture2D* left = OpenShared(leftEye);
 	ID3D11Texture2D* right = OpenShared(rightEye);
-	// single-pass-instanced apps (Demeo, Beat Saber, ...) submit ONE
-	// Texture2DArray shared by both eyes: slice 0 = left, slice 1 = right.
-	// detect it from the opened texture and route each eye to its slice.
-	UINT leftSlices = 1;
-	if(left){
-		D3D11_TEXTURE2D_DESC leftDesc = {};
-		left->GetDesc(&leftDesc);
-		leftSlices = leftDesc.ArraySize;
-	}
-	if(left && leftSlices >= 2 && (right == left || !right)){
-		if(loggedArrayTextures.insert((uint64_t)leftEye).second){
-			DriverLog("FrameProcessor: layer is a texture array (%u slices), processing per-slice (single-pass instanced app)", leftSlices);
-		}
-		ok &= ProcessEye(left, leftBounds, 0, 0, settings);
-		ok &= ProcessEye(left, rightBounds, 1, 1, settings);
-	}else{
-		if(left){
-			ok &= ProcessEye(left, leftBounds, 0, 0, settings);
-		}
-		bool boundsDiffer = memcmp(&leftBounds, &rightBounds, sizeof(vr::VRTextureBounds_t)) != 0;
-		if(right && (right != left || boundsDiffer)){
-			ok &= ProcessEye(right, rightBounds, 1, 0, settings);
-		}
+	// the full-view eyes keep their unprocessed source only when an inset
+	// follows: known here in the Present path, a hint at submit time
+	insetExpected = foveal != nullptr || expectInset;
+	ok &= ProcessLayerEyes(left, right, leftEye, rightEye, leftBounds, rightBounds,
+		gxr::layers::LayerRole::Full, settings);
+	// the inset of the same frame: same sync window, same settings, one Flush
+	if(foveal){
+		ok &= ProcessFovealEyes(*foveal, settings);
 	}
 
 	// submit our commands to the GPU before releasing the mutex. without this the
@@ -2003,12 +2297,7 @@ bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::Sh
 	context->Flush();
 	// publish this frame's shadows only AFTER the producing Flush, so the
 	// redirect can never hand vrlink an unflushed image
-	for(auto &pair : shadowSets){
-		if(pair.second.usedThisFrame){
-			pair.second.usedThisFrame = false;
-			ZeroCopyV3::Get().MarkFresh((uint32_t)(pair.first >> 32), (uint32_t)(pair.first & 0xFFFFFFFFu), pair.second.index);
-		}
-	}
+	MarkShadowsFresh();
 
 	mutex->ReleaseSync(0);
 	mutex->Release();
@@ -2058,6 +2347,7 @@ bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::Sh
 	// deferred scratch eviction drain: the mutex is released, vrlink can
 	// consume the frame - release cost here is invisible to the pipeline
 	DrainPendingEvictions(false);
+	ReleaseIdleViewCopies();
 
 	if(cfgHitchDiag){
 		double workMs = (NowUs() - tFrameUs) / 1000.0;
@@ -2067,6 +2357,54 @@ bool FrameProcessor::ProcessSceneLayer(vr::SharedTextureHandle_t leftEye, vr::Sh
 		hdPrevAcqMs = acqMs;
 		hdPrevWorkMs = workMs;
 	}
+	return ok;
+}
+
+bool FrameProcessor::ProcessFovealLayer(const FovealInset &foveal, vr::SharedTextureHandle_t syncTexture,
+		const FrameProcessSettings &settings){
+	// process-at-submit continuation: ProcessSceneLayer already ran for this
+	// frame (frame accounting, lut/map bakes, diagnostics, shadow publication
+	// of the full view), so only the inset is drawn, in its own sync window.
+	std::lock_guard<std::mutex> guard(lock);
+	if(!EnsureDevice()){
+		return false;
+	}
+	if(!EnsureShaders()){
+		return false;
+	}
+	ID3D11Texture2D* sync = OpenShared(syncTexture);
+	if(!sync){
+		return false;
+	}
+	IDXGIKeyedMutex* mutex = nullptr;
+	if(FAILED(sync->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&mutex)) || !mutex){
+		PROCESSOR_ERROR("FrameProcessor: sync texture has no keyed mutex, skipping foveal inset");
+		return false;
+	}
+	int baseTimeout = settings.config.syncTimeoutMs;
+	if(baseTimeout < 1){ baseTimeout = 1; }
+	if(baseTimeout > 100){ baseTimeout = 100; }
+	uint32_t timeout = (uint32_t)baseTimeout;
+	if(consecutiveSyncSkips > 0){
+		uint32_t escalated = (uint32_t)baseTimeout * 3;
+		timeout = escalated < 15 ? 15 : escalated;
+	}
+	HRESULT hr = mutex->AcquireSync(0, timeout);
+	if(hr != S_OK){
+		consecutiveSyncSkips++;
+		mutex->Release();
+		PROCESSOR_ERROR("FrameProcessor: AcquireSync returned 0x%08X, skipping foveal inset (%d consecutive)", (unsigned)hr, consecutiveSyncSkips);
+		return false;
+	}
+	if(consecutiveSyncSkips > 0){
+		DriverLog("FrameProcessor: sync recovered after %d skipped frames", consecutiveSyncSkips);
+		consecutiveSyncSkips = 0;
+	}
+	bool ok = ProcessFovealEyes(foveal, settings);
+	context->Flush();
+	MarkShadowsFresh();
+	mutex->ReleaseSync(0);
+	mutex->Release();
 	return ok;
 }
 

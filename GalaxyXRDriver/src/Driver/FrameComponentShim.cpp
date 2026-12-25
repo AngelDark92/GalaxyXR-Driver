@@ -158,6 +158,31 @@ void DirectModeComponentShim::CreateSwapTextureSet(uint32_t unPid, const SwapTex
 		ofSpike.capturedFlags = pOutSwapTextureSet->unTextureFlags;
 		ofSpike.capturedDescValid = true;
 	}
+	if(pOutSwapTextureSet){
+		// remember which three handles form one set, so a destroy that names
+		// one of them can drop all three. a handle value that is already
+		// recorded was reused by a new set: its old caches are stale.
+		const uint64_t handles[3] = {
+			(uint64_t)pOutSwapTextureSet->rSharedTextureHandles[0],
+			(uint64_t)pOutSwapTextureSet->rSharedTextureHandles[1],
+			(uint64_t)pOutSwapTextureSet->rSharedTextureHandles[2] };
+		std::vector<uint64_t> reused;
+		{
+			std::lock_guard<std::mutex> guard(swapSetLock);
+			reused = swapSets.Add(unPid, handles);
+		}
+		for(uint64_t handle : reused){
+			processor.EvictTexture((vr::SharedTextureHandle_t)handle);
+		}
+		// whatever a cache holds under these handle values belongs to a set
+		// that is gone, recorded or not (DestroyAllSwapTextureSets drops only
+		// its own pid's sets, so this is what clears a reused value)
+		for(uint64_t handle : handles){
+			if(handle != 0){
+				processor.EvictTexture((vr::SharedTextureHandle_t)handle);
+			}
+		}
+	}
 	if(pSwapTextureSetDesc && pOutSwapTextureSet){
 		// nFormat is a DXGI_FORMAT on D3D11. unTextureFlags tells us about
 		// keyed-mutex / shared handle semantics (vr::VRSwapTextureFlag_*).
@@ -174,14 +199,37 @@ void DirectModeComponentShim::CreateSwapTextureSet(uint32_t unPid, const SwapTex
 
 void DirectModeComponentShim::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle){
 	DriverLog("FrameComponentShim: DestroySwapTextureSet %llx", (unsigned long long)sharedTextureHandle);
-	processor.EvictTexture(sharedTextureHandle);
+	// the compositor names ONE handle of the set's three; every cache keyed by
+	// a handle (opened textures, views, zero-copy shadows) must drop the siblings too
+	std::vector<uint64_t> members;
+	{
+		std::lock_guard<std::mutex> guard(swapSetLock);
+		members = swapSets.Remove((uint64_t)sharedTextureHandle);
+	}
+	for(uint64_t member : members){
+		processor.EvictTexture((vr::SharedTextureHandle_t)member);
+	}
 	original->DestroySwapTextureSet(sharedTextureHandle);
 }
 
 void DirectModeComponentShim::DestroyAllSwapTextureSets(uint32_t unPid){
 	DriverLog("FrameComponentShim: DestroyAllSwapTextureSets pid=%u", unPid);
-	// handles are not tracked per pid, drop everything and let the caches repopulate
-	processor.EvictAll();
+	// only this process's sets go: another process (the compositor, a second
+	// app) keeps its registered sets and its cached textures and shadows
+	std::vector<uint64_t> members;
+	{
+		std::lock_guard<std::mutex> guard(swapSetLock);
+		members = swapSets.RemoveProcess(unPid);
+	}
+	for(uint64_t member : members){
+		processor.EvictTexture((vr::SharedTextureHandle_t)member);
+	}
+	// the old EvictAll also dropped the cached sync texture, which belongs to
+	// no pid's swap sets: a sync handle value reused across this teardown must
+	// not keep the old texture's mutex. The next frame reopens it.
+	if(lastSyncTexture != 0){
+		processor.EvictTexture(lastSyncTexture);
+	}
 	// OF-SPIKE 2026-10-17 (brief W3A; remove or replace at W3C): if the app
 	// that owns the injection spike's private sets is being purged, release
 	// them through the wrapped original first (guarded against double
@@ -200,11 +248,22 @@ bool DirectModeComponentShim::GalaxyLinkAllows() const{
 	return galaxyLinkLineage == 0 || gxr::galaxylink::IsAdmittedLineage(galaxyLinkLineage);
 }
 
+static double NowSeconds();
+
+void DirectModeComponentShim::ResetFrameLayers(){
+	fovealInPreviousFrame = fovealThisFrame;
+	fovealThisFrame = false;
+	layersThisFrame = 0;
+	gxr::layers::ResetFrame(frameLayers);
+	haveFovealLayer = false;
+	fullProcessedAtSubmit = false;
+}
+
 void DirectModeComponentShim::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]){
 	if(!GalaxyLinkAllows()){
 		// Disconnected / foreign epoch: forward byte-for-byte, no observation.
 		haveSceneLayer = false;
-		layersThisFrame = 0;
+		ResetFrameLayers();
 		original->SubmitLayer(perEye);
 		return;
 	}
@@ -224,10 +283,19 @@ void DirectModeComponentShim::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]
 			perEye[0].bounds.uMin, perEye[0].bounds.vMin, perEye[0].bounds.uMax, perEye[0].bounds.vMax,
 			perEye[0].flHmdPosePredictionTimeInSecondsFromNow);
 	}
-	// capture the scene layer (first layer of the frame) for processing in Present.
-	// later layers (e.g. the dashboard while it is open) are quads recomposited by
-	// the driver at their own pose and are left untouched.
-	if(layersThisFrame == 1){
+	// a new image was submitted for these source textures: any shadow made
+	// from their previous content is stale from here on, whether or not this
+	// frame ends up processed (lock-free no-op until zero-copy registers one)
+	for(int eye = 0; eye < 2; eye++){
+		ZeroCopyV3::Get().Invalidate(gxr::layers::ShadowKey((uint64_t)perEye[eye].hTexture));
+	}
+	// route the layer: the first layer of the frame is the full view (captured
+	// for processing in Present); a later layer is the foveal inset only if
+	// every positive test passes (LayerRouting.h). anything else (e.g. the
+	// dashboard while it is open) is a quad recomposited by the driver at its
+	// own pose and is forwarded untouched, with a rate-limited reason.
+	const gxr::layers::Classification routed = gxr::layers::ClassifyLayer(frameLayers, MakeLayerSubmission(perEye));
+	if(routed.role == gxr::layers::LayerRole::Full){
 		UpdateStationaryDimming(perEye[0].mHmdPose);
 		UpdateSwimProbePose(perEye[0].mHmdPose);
 		haveSceneLayer = true;
@@ -243,11 +311,95 @@ void DirectModeComponentShim::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]
 		// stays constant across frames.
 		if(active && processAtSubmit && lastSyncTexture != 0){
 			MaybeLogSwimProbe(settings);
-			processor.ProcessSceneLayer(sceneLeft, sceneRight, sceneLeftBounds, sceneRightBounds, lastSyncTexture, settings);
+			// the inset has not been submitted yet: keep the full view's source
+			// for it only if the previous frame had one (a hint, it costs
+			// nothing when wrong; a missing source is logged by the processor)
+			const bool processedFull = processor.ProcessSceneLayer(sceneLeft, sceneRight, sceneLeftBounds, sceneRightBounds, lastSyncTexture, settings,
+				nullptr, fovealInPreviousFrame);
 			haveSceneLayer = false;
+			// the frame's inset (if one follows) reuses this one snapshot
+			// instead of running the per-frame settings step a second time,
+			// and is only drawn after a full view that was processed
+			if(processedFull){
+				submitSettings = settings;
+				fullProcessedAtSubmit = true;
+			}
 		}
+		for(int eye = 0; eye < 2; eye++){
+			fullProjection[eye][0] = perEye[eye].mProjection.m[0][0];
+			fullProjection[eye][1] = perEye[eye].mProjection.m[1][1];
+			fullProjection[eye][2] = perEye[eye].mProjection.m[0][2];
+			fullProjection[eye][3] = perEye[eye].mProjection.m[1][2];
+		}
+	}else if(routed.role == gxr::layers::LayerRole::Foveal){
+		haveFovealLayer = true;
+		fovealThisFrame = true;
+		fovealLayer.left = perEye[0].hTexture;
+		fovealLayer.right = perEye[1].hTexture;
+		fovealLayer.leftPlacement = perEye[0].bounds;
+		fovealLayer.rightPlacement = perEye[1].bounds;
+		const double now = NowSeconds();
+		if(lastFovealLogTime == 0 || now - lastFovealLogTime >= 30.0){
+			lastFovealLogTime = now;
+			LogLayerVerdict("identified as the foveal inset", routed, perEye);
+		}
+		if(fullProcessedAtSubmit && lastSyncTexture != 0){
+			processor.ProcessFovealLayer(fovealLayer, lastSyncTexture, submitSettings);
+			haveFovealLayer = false;
+		}
+	}else if(layerSkipLog.Allow(routed.reason, NowSeconds())){
+		// everything needed to judge the verdict from one log: layer index,
+		// texture sizes, both eyes' bounds, both projections, pose delta
+		LogLayerVerdict("passed through untouched", routed, perEye);
 	}
 	original->SubmitLayer(perEye);
+}
+
+gxr::layers::LayerSubmission DirectModeComponentShim::MakeLayerSubmission(const SubmitLayerPerEye_t (&perEye)[2]){
+	gxr::layers::LayerSubmission layer;
+	for(int eye = 0; eye < 2; eye++){
+		layer.eye[eye].texture = gxr::layers::ShadowKey((uint64_t)perEye[eye].hTexture);
+		layer.eye[eye].depth = (uint64_t)perEye[eye].hDepthTexture;
+		layer.eye[eye].bounds = { perEye[eye].bounds.uMin, perEye[eye].bounds.vMin, perEye[eye].bounds.uMax, perEye[eye].bounds.vMax };
+	}
+	for(int row = 0; row < 3; row++){
+		for(int col = 0; col < 4; col++){
+			layer.pose[row * 4 + col] = perEye[0].mHmdPose.m[row][col];
+		}
+	}
+	layer.predictSeconds = perEye[0].flHmdPosePredictionTimeInSecondsFromNow;
+	return layer;
+}
+
+// One line per verdict with every fact the classification could turn on, so a
+// single session (e.g. dashboard open) settles whether a layer is the inset:
+// layer index, texture sizes, both eyes' bounds, both layers' projections
+// (m00 m11 m02 m12), head pose delta against its tolerance, and both
+// prediction times (informational: not a test, see LayerRouting.h).
+void DirectModeComponentShim::LogLayerVerdict(const char* verdict, const gxr::layers::Classification &routed,
+		const SubmitLayerPerEye_t (&perEye)[2]){
+	uint32_t width[2] = {}, height[2] = {};
+	const bool haveSizes = processor.QueryLayerSize(perEye[0].hTexture, width[0], height[0])
+		& processor.QueryLayerSize(perEye[1].hTexture, width[1], height[1]);
+	char sizes[64] = "n/a";
+	if(haveSizes){
+		snprintf(sizes, sizeof(sizes), "%ux%u, %ux%u", width[0], height[0], width[1], height[1]);
+	}
+	DriverLog("FrameComponentShim: layer %d of frame %llu %s%s%s tex=(%llx, %llx) size=(%s) "
+		"boundsL=(%.3f %.3f %.3f %.3f) boundsR=(%.3f %.3f %.3f %.3f) "
+		"projL full=(%.4f %.4f %.4f %.4f) layer=(%.4f %.4f %.4f %.4f) projR full=(%.4f %.4f %.4f %.4f) layer=(%.4f %.4f %.4f %.4f) "
+		"poseDelta=%.6g tolerance=%.6g predict full=%.4fs layer=%.4fs",
+		layersThisFrame, (unsigned long long)frameCount, verdict,
+		routed.reason == gxr::layers::RejectReason::None ? "" : ": ", routed.reason == gxr::layers::RejectReason::None ? "" : gxr::layers::ReasonText(routed.reason),
+		(unsigned long long)perEye[0].hTexture, (unsigned long long)perEye[1].hTexture, sizes,
+		perEye[0].bounds.uMin, perEye[0].bounds.vMin, perEye[0].bounds.uMax, perEye[0].bounds.vMax,
+		perEye[1].bounds.uMin, perEye[1].bounds.vMin, perEye[1].bounds.uMax, perEye[1].bounds.vMax,
+		fullProjection[0][0], fullProjection[0][1], fullProjection[0][2], fullProjection[0][3],
+		perEye[0].mProjection.m[0][0], perEye[0].mProjection.m[1][1], perEye[0].mProjection.m[0][2], perEye[0].mProjection.m[1][2],
+		fullProjection[1][0], fullProjection[1][1], fullProjection[1][2], fullProjection[1][3],
+		perEye[1].mProjection.m[0][0], perEye[1].mProjection.m[1][1], perEye[1].mProjection.m[0][2], perEye[1].mProjection.m[1][2],
+		routed.poseDelta, gxr::layers::poseTolerance,
+		frameLayers.full.predictSeconds, perEye[0].flHmdPosePredictionTimeInSecondsFromNow);
 }
 
 static double NowSeconds(){
@@ -1871,6 +2023,9 @@ bool DirectModeComponentShim::GetActiveSettings(FrameProcessSettings &settings, 
 	}
 	remapActive |= config.alignment.leftH != 0 || config.alignment.leftV != 0
 		|| config.alignment.rightH != 0 || config.alignment.rightV != 0;
+	// the pass moves pixels: the foveal inset then keeps the unprocessed full
+	// view to sample where the warp leaves its own texture
+	settings.remapActive = remapActive || mapActive;
 	// 2026-09-25: clear activity before returning false. A skipped eye
 	// pass must not leave an old processed shadow eligible for redirection.
 	ZeroCopyV3::Get().SetArmed(config.enable && (colorActive || remapActive));
@@ -1880,7 +2035,7 @@ bool DirectModeComponentShim::GetActiveSettings(FrameProcessSettings &settings, 
 void DirectModeComponentShim::Present(vr::SharedTextureHandle_t syncTexture){
 	if(!GalaxyLinkAllows()){
 		haveSceneLayer = false;
-		layersThisFrame = 0;
+		ResetFrameLayers();
 		original->Present(syncTexture);
 		return;
 	}
@@ -1912,6 +2067,12 @@ void DirectModeComponentShim::Present(vr::SharedTextureHandle_t syncTexture){
 				gaze.targetX, gaze.targetY, gaze.targetZ, eyeTrackingTap.GetSampleRate());
 		}
 	}
+	// the processor caches the opened sync texture by handle. A new handle
+	// retires the previous one: it was last used by this frame's submit-time
+	// processing (already done) and nothing uses it from here on.
+	if(lastSyncTexture != 0 && lastSyncTexture != syncTexture){
+		processor.EvictTexture(lastSyncTexture);
+	}
 	lastSyncTexture = syncTexture;
 	// process the scene layer before the driver consumes it
 	if(haveSceneLayer){
@@ -1919,11 +2080,14 @@ void DirectModeComponentShim::Present(vr::SharedTextureHandle_t syncTexture){
 		bool processAtSubmit = false;
 		if(GetActiveSettings(settings, processAtSubmit) && !processAtSubmit){
 			MaybeLogSwimProbe(settings);
-			processor.ProcessSceneLayer(sceneLeft, sceneRight, sceneLeftBounds, sceneRightBounds, syncTexture, settings);
+			// the frame's foveal inset (if identified) rides in the same
+			// sync window, with this one settings snapshot
+			processor.ProcessSceneLayer(sceneLeft, sceneRight, sceneLeftBounds, sceneRightBounds, syncTexture, settings,
+				haveFovealLayer ? &fovealLayer : nullptr);
 		}
 		haveSceneLayer = false;
 	}
-	layersThisFrame = 0;
+	ResetFrameLayers();
 	frameCount++;
 	double ofDurFwd = 0.0;
 	if(ofSpike){

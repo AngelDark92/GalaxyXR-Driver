@@ -22,53 +22,103 @@ void ZeroCopyV3::SetProcessingDevice(ID3D11Device* device){
 	processingDevice = device;
 }
 
-void ZeroCopyV3::PublishShadow(uint32_t width, uint32_t height, int index, HANDLE sharedHandle){
-	if(index < 0 || index >= slots){ return; }
-	uint64_t key = ((uint64_t)width << 32) | height;
+// Moves the vrlink-side open out of the map entry so the caller can release
+// it after dropping zLock.
+void ZeroCopyV3::Released::Add(Opened &opened){
+	if(opened.srv){ srvs.push_back(opened.srv); }
+	if(opened.resource){ resources.push_back(opened.resource); }
+	opened = Opened();
+}
+
+void ZeroCopyV3::Released::Run(){
+	for(auto *srv : srvs){ srv->Release(); }
+	for(auto *resource : resources){ resource->Release(); }
+	srvs.clear();
+	resources.clear();
+}
+
+void ZeroCopyV3::PublishShadow(uint64_t sourceKey, HANDLE sharedHandle){
+	Released released;
 	bool announce = false;
-	ID3D11Resource* toRelease = nullptr;
-	ID3D11ShaderResourceView* toReleaseSRV = nullptr;
+	size_t known = 0;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
-		Entry &e = entries[key];
-		if(e.handle[index] != sharedHandle){
-			// (re)registered: drop any vrlink-side open of the old handle
-			// (the actual Release happens OUTSIDE the lock — a COM release
-			// can run destruction work, and nothing runs under our locks)
-			toRelease = e.opened[index];
-			e.opened[index] = nullptr;
-			toReleaseSRV = e.openedSRV[index];
-			e.openedSRV[index] = nullptr;
-			e.handle[index] = sharedHandle;
-			announce = (index == 0);
+		auto result = table.Publish(sourceKey, (void*)sharedHandle);
+		if(result.replaced){
+			// shadow re-registered: drop any vrlink-side open of the old handle
+			auto old = openedShadows.find(sourceKey);
+			if(old != openedShadows.end()){
+				released.Add(old->second);
+				openedShadows.erase(old);
+			}
+		}
+		if(result.evicted){
+			auto victim = openedShadows.find(result.evictedKey);
+			if(victim != openedShadows.end()){
+				released.Add(victim->second);
+				openedShadows.erase(victim);
+			}
+		}
+		anyEntries.store(table.Size() != 0, std::memory_order_relaxed);
+		if(result.registered && !result.replaced && registeredLogged < 8){
+			registeredLogged++;
+			announce = true;
+			known = table.Size();
 		}
 	}
-	if(toReleaseSRV){
-		toReleaseSRV->Release();
-	}
-	if(toRelease){
-		toRelease->Release();
-	}
+	released.Run();
 	if(announce){
-		DriverLog("zero-copy v3: shadow set registered for %ux%u", width, height);
+		DriverLog("zero-copy v3: shadow registered for source %llx (%zu tracked)", (unsigned long long)sourceKey, known);
 	}
 }
 
-void ZeroCopyV3::MarkFresh(uint32_t width, uint32_t height, int index){
-	if(index < 0 || index >= slots){ return; }
-	uint64_t key = ((uint64_t)width << 32) | height;
+void ZeroCopyV3::MarkFresh(uint64_t sourceKey){
 	std::lock_guard<std::mutex> guard(zLock);
-	auto found = entries.find(key);
-	if(found == entries.end()){ return; }
-	found->second.freshIndex = index;
-	found->second.freshTime = NowSeconds();
+	table.MarkFresh(sourceKey, NowSeconds());
 }
 
-ID3D11Resource* ZeroCopyV3::AcquireRedirect(uint32_t width, uint32_t height, ID3D11Device* device){
+void ZeroCopyV3::Invalidate(uint64_t sourceKey){
+	// per submitted layer, also while zero-copy was never used: stay lock-free
+	// until the first shadow is registered
+	if(!anyEntries.load(std::memory_order_relaxed)){ return; }
+	std::lock_guard<std::mutex> guard(zLock);
+	table.Invalidate(sourceKey);
+}
+
+void ZeroCopyV3::EvictSource(uint64_t sourceKey){
+	if(!anyEntries.load(std::memory_order_relaxed)){ return; }
+	Released released;
+	{
+		std::lock_guard<std::mutex> guard(zLock);
+		table.Evict(sourceKey);
+		auto found = openedShadows.find(sourceKey);
+		if(found != openedShadows.end()){
+			released.Add(found->second);
+			openedShadows.erase(found);
+		}
+		anyEntries.store(table.Size() != 0, std::memory_order_relaxed);
+	}
+	released.Run();
+}
+
+void ZeroCopyV3::EvictAll(){
+	if(!anyEntries.load(std::memory_order_relaxed)){ return; }
+	Released released;
+	{
+		std::lock_guard<std::mutex> guard(zLock);
+		table.EvictAll();
+		for(auto &pair : openedShadows){
+			released.Add(pair.second);
+		}
+		openedShadows.clear();
+		anyEntries.store(false, std::memory_order_relaxed);
+	}
+	released.Run();
+}
+
+ID3D11Resource* ZeroCopyV3::AcquireRedirect(uint64_t sourceKey, ID3D11Device* device){
 	if(!Armed() || !device){ return nullptr; }
-	uint64_t key = ((uint64_t)width << 32) | height;
-	HANDLE toOpen = nullptr;
-	int idx = -1;
+	void* toOpen = nullptr;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
 		if(device == processingDevice){
@@ -76,101 +126,85 @@ ID3D11Resource* ZeroCopyV3::AcquireRedirect(uint32_t width, uint32_t height, ID3
 			// never redirect our own reads (feedback loop)
 			return nullptr;
 		}
-		auto found = entries.find(key);
-		if(found == entries.end()){
-			noEntry++;
-			return nullptr;
+		switch(table.Find(sourceKey, NowSeconds(), toOpen)){
+			case gxr::layers::ShadowTable::Lookup::Hit:
+				break;
+			case gxr::layers::ShadowTable::Lookup::UnknownKey:
+				unknownIdentity++;
+				return nullptr;
+			case gxr::layers::ShadowTable::Lookup::NoEntry:
+				noEntry++;
+				return nullptr;
+			case gxr::layers::ShadowTable::Lookup::Stale:
+				stale++;
+				return nullptr;
+			case gxr::layers::ShadowTable::Lookup::NoHandle:
+			default:
+				openFail++;
+				return nullptr;
 		}
-		Entry &e = found->second;
-		idx = e.freshIndex;
-		if(idx < 0 || NowSeconds() - e.freshTime > 0.15){
-			stale++;
-			return nullptr;
-		}
-		if(e.openedDevice == device && e.opened[idx]){
-			return e.opened[idx];
-		}
-		toOpen = e.handle[idx];
-		if(!toOpen){
-			openFail++;
-			return nullptr;
+		auto cached = openedShadows.find(sourceKey);
+		if(cached != openedShadows.end() && cached->second.resource
+				&& cached->second.device == device && cached->second.handle == toOpen){
+			// the caller's own reference, taken under the lock: EvictSource
+			// may release the cached one the moment the lock is dropped
+			cached->second.resource->AddRef();
+			return cached->second.resource;
 		}
 	}
 	// open OUTSIDE the lock. ID3D11Device methods are thread safe, and this
 	// runs on vrlink's thread which is already mid D3D work on that device.
 	ID3D11Resource* opened = nullptr;
-	HRESULT hr = device->OpenSharedResource(toOpen, __uuidof(ID3D11Resource), (void**)&opened);
+	HRESULT hr = device->OpenSharedResource((HANDLE)toOpen, __uuidof(ID3D11Resource), (void**)&opened);
 	if(FAILED(hr) || !opened){
 		std::lock_guard<std::mutex> guard(zLock);
 		openFail++;
 		return nullptr;
 	}
+	Released released;
+	ID3D11Resource* result = nullptr;
 	{
-		ID3D11Resource* deferred[slots + 1] = {};
-		int deferredCount = 0;
-		ID3D11ShaderResourceView* deferredSRV[slots] = {};
-		int deferredSRVCount = 0;
-		ID3D11Resource* result = nullptr;
-		{
-			std::lock_guard<std::mutex> guard(zLock);
-			auto found = entries.find(key);
-			if(found != entries.end()){
-				Entry &e = found->second;
-				if(e.openedDevice != device){
-					// device changed (or first open): drop stale opens
-					for(int i = 0; i < slots; i++){
-						if(e.opened[i]){
-							deferred[deferredCount++] = e.opened[i];
-							e.opened[i] = nullptr;
-						}
-						if(e.openedSRV[i]){
-							deferredSRV[deferredSRVCount++] = e.openedSRV[i];
-							e.openedSRV[i] = nullptr;
-						}
-					}
-					e.openedDevice = device;
-				}
-				if(e.opened[idx]){
-					deferred[deferredCount++] = e.opened[idx];
-				}
-				e.opened[idx] = opened;
-				result = opened;
-			}
+		std::lock_guard<std::mutex> guard(zLock);
+		void* current = nullptr;
+		// the shadow may have been re-registered or evicted during the open
+		if(table.Find(sourceKey, NowSeconds(), current) == gxr::layers::ShadowTable::Lookup::Hit
+				&& current == toOpen){
+			Opened &slot = openedShadows[sourceKey];
+			released.Add(slot);
+			slot.resource = opened;
+			slot.device = device;
+			slot.handle = toOpen;
+			opened->AddRef(); // the caller's reference; the slot keeps its own
+			result = opened;
 		}
-		// releases OUTSIDE the lock (COM release can run destruction work)
-		for(int i = 0; i < deferredSRVCount; i++){
-			deferredSRV[i]->Release();
-		}
-		for(int i = 0; i < deferredCount; i++){
-			deferred[i]->Release();
-		}
-		if(result){
-			return result;
-		}
+	}
+	released.Run();
+	if(result){
+		return result;
 	}
 	opened->Release();
 	return nullptr;
 }
 
-ID3D11ShaderResourceView* ZeroCopyV3::AcquireRedirectSRV(uint32_t width, uint32_t height, ID3D11Device* device){
+ID3D11ShaderResourceView* ZeroCopyV3::AcquireRedirectSRV(uint64_t sourceKey, ID3D11Device* device){
 	// resolve the fresh shadow resource on this device first (handles the
 	// device guard, freshness window, lazy open and all bookkeeping)
-	ID3D11Resource* res = AcquireRedirect(width, height, device);
+	// `res` carries the caller reference AcquireRedirect took: it keeps the
+	// resource alive for the create below and is dropped on every exit
+	ID3D11Resource* res = AcquireRedirect(sourceKey, device);
 	if(!res){ return nullptr; }
-	uint64_t key = ((uint64_t)width << 32) | height;
-	int idx = -1;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
-		auto found = entries.find(key);
-		if(found == entries.end()){ return nullptr; }
-		Entry &e = found->second;
-		idx = e.freshIndex;
-		if(idx < 0 || e.opened[idx] != res){
+		auto found = openedShadows.find(sourceKey);
+		if(found == openedShadows.end() || found->second.resource != res){
 			// raced with a refresh; skip this frame (passthrough)
+			res->Release();
 			return nullptr;
 		}
-		if(e.openedSRV[idx]){
-			return e.openedSRV[idx];
+		if(found->second.srv){
+			found->second.srv->AddRef(); // caller's reference, taken under the lock
+			res->Release();
+			return found->second.srv;
 		}
 	}
 	// create OUTSIDE the lock (thread-safe device method). null desc =
@@ -179,24 +213,26 @@ ID3D11ShaderResourceView* ZeroCopyV3::AcquireRedirectSRV(uint32_t width, uint32_
 	// matches what vrlink's own layer SRV sees.
 	ID3D11ShaderResourceView* srv = nullptr;
 	if(FAILED(device->CreateShaderResourceView(res, nullptr, &srv)) || !srv){
-		std::lock_guard<std::mutex> guard(zLock);
-		openFail++;
+		{
+			std::lock_guard<std::mutex> guard(zLock);
+			openFail++;
+		}
+		res->Release();
 		return nullptr;
 	}
 	ID3D11ShaderResourceView* toRelease = nullptr;
 	ID3D11ShaderResourceView* result = nullptr;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
-		auto found = entries.find(key);
-		if(found != entries.end()){
-			Entry &e = found->second;
-			if(e.freshIndex == idx && e.opened[idx] == res){
-				toRelease = e.openedSRV[idx];
-				e.openedSRV[idx] = srv;
-				result = srv;
-			}
+		auto found = openedShadows.find(sourceKey);
+		if(found != openedShadows.end() && found->second.resource == res){
+			toRelease = found->second.srv;
+			found->second.srv = srv;  // the slot's reference
+			srv->AddRef();            // the caller's reference
+			result = srv;
 		}
 	}
+	res->Release();
 	if(result){
 		if(toRelease){ toRelease->Release(); }
 		return result;
@@ -225,37 +261,37 @@ void ZeroCopyV3::CountRedirect(){
 
 void ZeroCopyV3::CountPassthrough(const char* reason){
 	bool logIt = false;
-	uint32_t s = 0, ne = 0, of = 0;
+	uint32_t s = 0, ne = 0, ui = 0, of = 0;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
 		if(passLogged < 6){
 			passLogged++;
 			logIt = true;
-			s = stale; ne = noEntry; of = openFail;
+			s = stale; ne = noEntry; ui = unknownIdentity; of = openFail;
 		}
 	}
 	if(logIt){
-		DriverLog("zero-copy v3: passthrough (%s) — unprocessed frame shipped (stale=%u noEntry=%u openFail=%u)",
-			reason, s, ne, of);
+		DriverLog("zero-copy v3: passthrough (%s) — unprocessed frame shipped (stale=%u noEntry=%u unknownIdentity=%u openFail=%u)",
+			reason, s, ne, ui, of);
 	}
 }
 
 void ZeroCopyV3::MaybeHeartbeat(){
 	if(!Armed()){ return; }
 	bool logIt = false;
-	uint32_t r = 0, s = 0, ne = 0, of = 0, nm = 0;
+	uint32_t r = 0, s = 0, ne = 0, ui = 0, of = 0, nm = 0;
 	{
 		std::lock_guard<std::mutex> guard(zLock);
 		double now = NowSeconds();
 		if(now - lastHeartbeat >= 30.0){
 			lastHeartbeat = now;
 			logIt = true;
-			r = redirects; s = stale; ne = noEntry; of = openFail; nm = nearMissLogged;
+			r = redirects; s = stale; ne = noEntry; ui = unknownIdentity; of = openFail; nm = nearMissLogged;
 		}
 	}
 	if(logIt){
-		DriverLog("zero-copy v3: heartbeat — redirects=%u stale=%u noEntry=%u openFail=%u nearMiss=%u (all-zero counters while armed mean the staging copy is NOT reaching the hook)",
-			r, s, ne, of, nm);
+		DriverLog("zero-copy v3: heartbeat — redirects=%u stale=%u noEntry=%u unknownIdentity=%u openFail=%u nearMiss=%u (all-zero counters while armed mean the staging copy is NOT reaching the hook)",
+			r, s, ne, ui, of, nm);
 	}
 }
 

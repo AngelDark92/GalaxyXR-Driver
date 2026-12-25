@@ -28,6 +28,7 @@
     <ClInclude Include="src\Driver\FrameProcessor.h" />
     <ClInclude Include="src\Driver\ReconLogger.h" />
     <ClInclude Include="src\Driver\ZeroCopy.h" />
+    <ClInclude Include="src\Driver\LayerRouting.h" />
     <ClInclude Include="src\Config\StreamTiers.h" />
     <ClInclude Include="src\Config\SteamVRSettingsJournal.h" />
     <ClInclude Include="src\Config\LosslessJson.h" />
