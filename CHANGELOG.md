@@ -6,6 +6,12 @@ New release entries are generated from commits on `main` and `dev`: `fix:` bumps
 version, `feat:` bumps the minor version, and `rework:` bumps the major version. See
 [the release workflow guide](Docs/Galaxy-XR-Companion/GITHUB-ACTIONS-RELEASE.md).
 
+## [2.3.3] - 2026-12-25
+
+### Fixes
+
+- stream-frame: apply image enhancements to the foveal layer (`df650de`)
+
 ## [2.3.3-dev.1] - 2026-12-24
 
 ### Fixes
